@@ -6,23 +6,34 @@ import java.time.Duration;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
 
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.core.exception.SdkException;
+import software.amazon.awssdk.services.s3.S3AsyncClient;
+import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.sts.StsClient;
 import software.amazon.awssdk.services.sts.auth.StsAssumeRoleCredentialsProvider;
 import software.amazon.awssdk.services.sts.auth.StsAssumeRoleWithWebIdentityCredentialsProvider;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.is;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+@Execution(ExecutionMode.SAME_THREAD)
 class ConnectionUtilsTest {
 
     private static AbstractConnection.AwsClientConfig config(
@@ -238,5 +249,126 @@ class ConnectionUtilsTest {
         );
 
         assertDoesNotThrow(() -> ConnectionUtils.configureClient(config, StsClient.builder()));
+    }
+
+    // --- proxy ---
+    private static final String PROXY_USER = "proxy-user";
+    private static final String PROXY_PASSWORD = "proxy-secret";
+    private static final String S3_ENDPOINT = "http://s3.proxy-test.invalid:9000";
+    private static final String STS_ENDPOINT = "http://sts.proxy-test.invalid:9001";
+    private static final String LIST_BUCKETS_XML = """
+        <ListAllMyBucketsResult><Owner><ID>owner</ID></Owner><Buckets><Bucket><Name>proxied-bucket</Name><CreationDate>2020-01-01T00:00:00.000Z</CreationDate></Bucket></Buckets></ListAllMyBucketsResult>""";
+    private static final String ASSUME_ROLE_XML = """
+        <AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleResult><Credentials><AccessKeyId>ASIAPROXYTEST</AccessKeyId><SecretAccessKey>assumed-secret</SecretAccessKey><SessionToken>assumed-token</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials><AssumedRoleUser><AssumedRoleId>AROA:session</AssumedRoleId><Arn>arn:aws:sts::123456789012:assumed-role/demo/session</Arn></AssumedRoleUser></AssumeRoleResult><ResponseMetadata><RequestId>req</RequestId></ResponseMetadata></AssumeRoleResponse>""";
+
+    @BeforeEach
+    void setStaticCredentials() {
+        // The STS client of an assume-role config signs with the default provider chain.
+        System.setProperty("aws.accessKeyId", "AKIAPROXYTEST");
+        System.setProperty("aws.secretAccessKey", "proxy-test-secret");
+    }
+
+    @AfterEach
+    void clearStaticCredentials() {
+        System.clearProperty("aws.accessKeyId");
+        System.clearProperty("aws.secretAccessKey");
+    }
+
+    private static LoopbackProxy proxy() throws Exception {
+        return new LoopbackProxy(
+            PROXY_USER, PROXY_PASSWORD,
+            request -> request.body().contains("Action=AssumeRole") ? ASSUME_ROLE_XML : LIST_BUCKETS_XML
+        );
+    }
+
+    private static AbstractConnection.AwsClientConfig proxiedConfig(LoopbackProxy proxy, String password, String stsRoleArn) {
+        return new AbstractConnection.AwsClientConfig(
+            "AKIAPROXYTEST", "proxy-test-secret", null, stsRoleArn, null, null, STS_ENDPOINT,
+            Duration.ofSeconds(900), "us-east-1", S3_ENDPOINT, null
+        ).withProxy(new AbstractConnection.AwsProxyConfig("127.0.0.1", proxy.port(), PROXY_USER, password));
+    }
+
+    @Test
+    void configureSyncClient_shouldAnswerTheProxyChallengeWithApache() throws Exception {
+        try (var proxy = proxy(); var client = ConnectionUtils.configureSyncClient(proxiedConfig(proxy, PROXY_PASSWORD, null), S3Client.builder()).forcePathStyle(true).build()) {
+            var buckets = client.listBuckets().buckets();
+
+            assertThat(buckets.getFirst().name(), is("proxied-bucket"));
+            assertThat(proxy.count(407), greaterThan(0L));
+            assertThat(proxy.authorized(), is(1L));
+            assertThat(proxy.seen().getLast().target(), containsString("s3.proxy-test.invalid"));
+        }
+    }
+
+    @Test
+    void configureSyncClient_shouldFailWith407WhenTheProxyPasswordIsWrong() throws Exception {
+        try (var proxy = proxy(); var client = ConnectionUtils.configureSyncClient(proxiedConfig(proxy, "wrong", null), S3Client.builder()).forcePathStyle(true).build()) {
+            assertThrows(SdkException.class, client::listBuckets);
+
+            assertThat(proxy.authorized(), is(0L));
+            assertThat(proxy.count(407), greaterThan(0L));
+        }
+    }
+
+    @Test
+    void configureAsyncClient_shouldTunnelWithPreemptiveCredentialsWithNetty() throws Exception {
+        try (var proxy = proxy(); var client = ConnectionUtils.configureAsyncClient(proxiedConfig(proxy, PROXY_PASSWORD, null), S3AsyncClient.builder()).forcePathStyle(true).build()) {
+            var buckets = client.listBuckets().get().buckets();
+
+            assertThat(buckets.getFirst().name(), is("proxied-bucket"));
+            assertThat(proxy.seen().getFirst().method(), is("CONNECT"));
+            assertThat(proxy.count(407), is(0L));
+            assertThat(proxy.authorized(), is(1L));
+        }
+    }
+
+    @Test
+    void configureAsyncClient_shouldHonourPoolSettingsWithAProxy() throws Exception {
+        try (var proxy = proxy(); var client = ConnectionUtils.configureAsyncClient(10, Duration.ofSeconds(5), proxiedConfig(proxy, PROXY_PASSWORD, null), S3AsyncClient.builder()).forcePathStyle(true).build()) {
+            assertThat(client.listBuckets().get().buckets().getFirst().name(), is("proxied-bucket"));
+            assertThat(proxy.authorized(), is(1L));
+        }
+    }
+
+    @Test
+    void credentialsProvider_shouldAssumeTheRoleThroughTheProxy() throws Exception {
+        try (var proxy = proxy(); var client = ConnectionUtils.configureSyncClient(proxiedConfig(proxy, PROXY_PASSWORD, "arn:aws:iam::123456789012:role/demo"), S3Client.builder()).forcePathStyle(true).build()) {
+            client.listBuckets();
+
+            // One authenticated request for the STS call and one for the S3 call, both through the proxy.
+            assertThat(proxy.authorized(), is(2L));
+            assertThat(proxy.seen().stream().map(LoopbackProxy.Seen::target).toList(), hasItem(containsString("sts.proxy-test.invalid")));
+        }
+    }
+
+    @Test
+    void applyProxy_shouldRouteTheCrtClientThroughTheProxy() throws Exception {
+        try (var proxy = proxy()) {
+            var config = proxiedConfig(proxy, PROXY_PASSWORD, null);
+            var builder = ConnectionUtils.applyProxy(
+                config,
+                S3AsyncClient.crtBuilder()
+                    .credentialsProvider(ConnectionUtils.credentialsProvider(config))
+                    .region(software.amazon.awssdk.regions.Region.US_EAST_1)
+                    .endpointOverride(URI.create(S3_ENDPOINT))
+                    .forcePathStyle(true)
+            );
+
+            try (var client = builder.build()) {
+                assertThat(client.listBuckets().get().buckets().getFirst().name(), is("proxied-bucket"));
+                assertThat(proxy.authorized(), greaterThan(0L));
+            }
+        }
+    }
+
+    @Test
+    void helpers_shouldBeNoOpsWithoutProxy() {
+        var config = config("a", "b", null, null);
+
+        assertDoesNotThrow(() -> ConnectionUtils.apacheHttpClientBuilder(config).build().close());
+        assertDoesNotThrow(() -> ConnectionUtils.nettyHttpClientBuilder(config).build().close());
+        var crt = software.amazon.awssdk.services.s3.S3AsyncClient.crtBuilder();
+        assertThat(ConnectionUtils.applyProxy(config, crt) == crt, is(true));
+        assertThat(config.proxy(), nullValue());
     }
 }

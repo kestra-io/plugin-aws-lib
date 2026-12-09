@@ -1,10 +1,13 @@
 package io.kestra.plugin.aws.shared;
 
+import java.net.Proxy;
+import java.time.Duration;
 import java.util.Map;
 
 import org.junit.jupiter.api.Test;
 
 import io.kestra.core.exceptions.KestraRuntimeException;
+import io.kestra.core.http.client.configurations.ProxyConfiguration;
 import io.kestra.core.junit.annotations.KestraTest;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.runners.RunContextFactory;
@@ -75,5 +78,113 @@ class AbstractConnectionInterfaceTest {
         var config = connection.awsClientConfig(runContextFactory.of());
 
         assertThat(config.webIdentityTokenSupplier(), nullValue());
+    }
+
+    private TestConnection connectionWith(ProxyConfiguration proxy) {
+        return TestConnection.builder().id("test").type(TestConnection.class.getName()).proxy(proxy).build();
+    }
+
+    private static ProxyConfiguration.ProxyConfigurationBuilder proxyBuilder() {
+        return ProxyConfiguration.builder().type(Property.ofValue(Proxy.Type.HTTP));
+    }
+
+    @Test
+    void awsClientConfig_shouldRenderTheProxy() throws Exception {
+        var proxy = proxyBuilder()
+            .address(Property.ofValue("proxy.example.com"))
+            .port(Property.ofExpression("{{ 3128 }}"))
+            .username(Property.ofValue("user"))
+            .password(Property.ofValue("s3cr3t"))
+            .build();
+
+        var config = connectionWith(proxy).awsClientConfig(runContextFactory.of());
+
+        assertThat(config.proxy().host(), is("proxy.example.com"));
+        assertThat(config.proxy().port(), is(3128));
+        assertThat(config.proxy().username(), is("user"));
+        assertThat(config.proxy().password(), is("s3cr3t"));
+    }
+
+    @Test
+    void awsClientConfig_shouldAcceptANullType() throws Exception {
+        var proxy = ProxyConfiguration.builder().address(Property.ofValue("proxy")).port(Property.ofValue(8080)).build();
+        // The core builder defaults the type to DIRECT, so clear it to mimic a flow that omits it on a custom object.
+        var withoutType = ProxyConfiguration.builder().type(null).address(proxy.getAddress()).port(proxy.getPort()).build();
+
+        assertThat(connectionWith(withoutType).awsClientConfig(runContextFactory.of()).proxy().host(), is("proxy"));
+    }
+
+    @Test
+    void awsClientConfig_shouldHaveNoProxyWhenUnsetOrWithoutAddress() throws Exception {
+        assertThat(connectionWith(null).awsClientConfig(runContextFactory.of()).proxy(), nullValue());
+        assertThat(connectionWith(proxyBuilder().build()).awsClientConfig(runContextFactory.of()).proxy(), nullValue());
+        assertThat(connectionWith(proxyBuilder().address(Property.ofValue("  ")).build()).awsClientConfig(runContextFactory.of()).proxy(), nullValue());
+    }
+
+    @Test
+    void awsClientConfig_shouldSendNoCredentialsWithoutUsername() throws Exception {
+        var proxy = proxyBuilder().address(Property.ofValue("proxy")).port(Property.ofValue(8080)).password(Property.ofValue("orphan")).build();
+
+        var rendered = connectionWith(proxy).awsClientConfig(runContextFactory.of()).proxy();
+
+        assertThat(rendered.username(), nullValue());
+        assertThat(rendered.password(), nullValue());
+    }
+
+    @Test
+    void awsClientConfig_shouldDefaultAnEmptyPasswordWhenOnlyUsernameIsSet() throws Exception {
+        var proxy = proxyBuilder().address(Property.ofValue("proxy")).port(Property.ofValue(8080)).username(Property.ofValue("user")).build();
+
+        assertThat(connectionWith(proxy).awsClientConfig(runContextFactory.of()).proxy().password(), is(""));
+    }
+
+    @Test
+    void awsClientConfig_shouldRejectDirectTypeWithAnAddress() {
+        var proxy = ProxyConfiguration.builder().type(Property.ofValue(Proxy.Type.DIRECT)).address(Property.ofValue("proxy")).port(Property.ofValue(8080)).build();
+
+        var exception = assertThrows(IllegalArgumentException.class, () -> connectionWith(proxy).awsClientConfig(runContextFactory.of()));
+        assertThat(exception.getMessage(), containsString("set proxy.type to HTTP"));
+    }
+
+    @Test
+    void awsClientConfig_shouldRejectSocks() {
+        var proxy = ProxyConfiguration.builder().type(Property.ofValue(Proxy.Type.SOCKS)).address(Property.ofValue("proxy")).port(Property.ofValue(1080)).build();
+
+        var exception = assertThrows(IllegalArgumentException.class, () -> connectionWith(proxy).awsClientConfig(runContextFactory.of()));
+        assertThat(exception.getMessage(), containsString("proxy.type SOCKS is not supported"));
+    }
+
+    @Test
+    void awsClientConfig_shouldRequireAPortWithAnAddress() {
+        var proxy = proxyBuilder().address(Property.ofValue("proxy")).build();
+
+        var exception = assertThrows(IllegalArgumentException.class, () -> connectionWith(proxy).awsClientConfig(runContextFactory.of()));
+        assertThat(exception.getMessage(), containsString("proxy.port is required"));
+    }
+
+    @Test
+    void toString_shouldNotLeakTheProxyPassword() throws Exception {
+        var proxy = proxyBuilder().address(Property.ofValue("proxy")).port(Property.ofValue(8080)).username(Property.ofValue("user")).password(Property.ofValue("s3cr3t")).build();
+        var connection = connectionWith(proxy);
+
+        var config = connection.awsClientConfig(runContextFactory.of());
+
+        assertThat(connection.toString(), not(containsString("s3cr3t")));
+        assertThat(config.proxy().toString(), not(containsString("s3cr3t")));
+        assertThat(config.toString(), not(containsString("s3cr3t")));
+    }
+
+    @Test
+    void awsClientConfig_shouldKeepTheProxyAcrossCopiesAndOldConstructors() {
+        var proxy = new AbstractConnection.AwsProxyConfig("proxy", 8080, "user", "pw");
+        var base = new AbstractConnection.AwsClientConfig("a", "b", null, null, null, null, null, Duration.ofSeconds(900), "us-east-1", null, "token", null);
+
+        assertThat(base.proxy(), nullValue());
+        assertThat(new AbstractConnection.AwsClientConfig("a", "b", null, null, null, null, null, Duration.ofSeconds(900), "us-east-1", null, "token").proxy(), nullValue());
+        assertThat(new AbstractConnection.AwsClientConfig("a", "b", null, null, null, null, null, Duration.ofSeconds(900), "us-east-1", null).proxy(), nullValue());
+
+        var withProxy = base.withProxy(proxy);
+        assertThat(withProxy.withStsRoleSessionDuration(Duration.ofHours(1)).proxy(), is(proxy));
+        assertThat(withProxy.withStsRoleSessionDuration(Duration.ofHours(1)).webIdentityToken(), is("token"));
     }
 }

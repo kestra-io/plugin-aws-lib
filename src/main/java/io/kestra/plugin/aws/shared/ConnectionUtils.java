@@ -16,7 +16,10 @@ import software.amazon.awssdk.awscore.client.builder.AwsClientBuilder;
 import software.amazon.awssdk.awscore.client.builder.AwsSyncClientBuilder;
 import software.amazon.awssdk.http.apache.ApacheHttpClient;
 import software.amazon.awssdk.http.nio.netty.NettyNioAsyncHttpClient;
+import software.amazon.awssdk.http.nio.netty.ProxyConfiguration;
 import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3CrtAsyncClientBuilder;
+import software.amazon.awssdk.services.s3.crt.S3CrtProxyConfiguration;
 import software.amazon.awssdk.services.sts.StsClient;
 import software.amazon.awssdk.services.sts.StsClientBuilder;
 import software.amazon.awssdk.services.sts.auth.StsAssumeRoleCredentialsProvider;
@@ -147,7 +150,8 @@ public class ConnectionUtils {
     }
 
     private static StsClientBuilder stsClientBuilder(final AbstractConnection.AwsClientConfig awsClientConfig) {
-        StsClientBuilder builder = StsClient.builder();
+        StsClientBuilder builder = StsClient.builder()
+            .httpClientBuilder(apacheHttpClientBuilder(awsClientConfig));
 
         final String stsEndpointOverride = awsClientConfig.stsEndpointOverride();
         if (StringUtils.isNotBlank(stsEndpointOverride)) {
@@ -164,6 +168,78 @@ public class ConnectionUtils {
     }
 
     /**
+     * Apache HTTP client builder with the library pool defaults, routed through the configured proxy when there is one.
+     * Pass the result to {@code httpClientBuilder(..)} so the SDK owns the client lifecycle.
+     */
+    public static ApacheHttpClient.Builder apacheHttpClientBuilder(final AbstractConnection.AwsClientConfig clientConfig) {
+        var builder = ApacheHttpClient.builder()
+            // 100 balances burst headroom against file-descriptor exhaustion under concurrent executions.
+            .maxConnections(100)
+            .connectionTimeout(Duration.ofSeconds(10));
+
+        var proxy = clientConfig.proxy();
+        if (proxy != null) {
+            builder.proxyConfiguration(
+                software.amazon.awssdk.http.apache.ProxyConfiguration.builder()
+                    .endpoint(URI.create("http://" + proxy.host() + ":" + proxy.port()))
+                    .username(proxy.username())
+                    .password(proxy.password())
+                    // The task value always wins: no NO_PROXY / http.nonProxyHosts bypass.
+                    .useSystemPropertyValues(false)
+                    .useEnvironmentVariableValues(false)
+                    .build()
+            );
+        }
+        return builder;
+    }
+
+    /**
+     * Netty HTTP client builder, routed through the configured proxy when there is one.
+     * Pass the result to {@code httpClientBuilder(..)} so the SDK owns the client lifecycle.
+     */
+    public static NettyNioAsyncHttpClient.Builder nettyHttpClientBuilder(final AbstractConnection.AwsClientConfig clientConfig) {
+        var builder = NettyNioAsyncHttpClient.builder();
+
+        var proxy = clientConfig.proxy();
+        if (proxy != null) {
+            builder.proxyConfiguration(
+                ProxyConfiguration.builder()
+                    .host(proxy.host())
+                    .port(proxy.port())
+                    .scheme("http")
+                    .username(proxy.username())
+                    .password(proxy.password())
+                    .useSystemPropertyValues(false)
+                    .useEnvironmentVariableValues(false)
+                    .build()
+            );
+        }
+        return builder;
+    }
+
+    /**
+     * Routes the S3 CRT client through the configured proxy; no-op when there is none.
+     */
+    public static S3CrtAsyncClientBuilder applyProxy(final AbstractConnection.AwsClientConfig clientConfig, final S3CrtAsyncClientBuilder builder) {
+        var proxy = clientConfig.proxy();
+        if (proxy != null) {
+            builder.httpConfiguration(
+                http -> http.proxyConfiguration(
+                    S3CrtProxyConfiguration.builder()
+                        .host(proxy.host())
+                        .port(proxy.port())
+                        .scheme("http")
+                        .username(proxy.username())
+                        .password(proxy.password())
+                        .useSystemPropertyValues(false)
+                        .build()
+                )
+            );
+        }
+        return builder;
+    }
+
+    /**
      * Configures and returns the given {@link AwsSyncClientBuilder}.
      */
     public static <C extends AwsClient, B extends AwsClientBuilder<B, C> & AwsSyncClientBuilder<B, C>> B configureSyncClient(
@@ -171,13 +247,7 @@ public class ConnectionUtils {
 
         builder
             // Use the httpClientBuilder to delegate the lifecycle management of the HTTP client to the AWS SDK
-            .httpClientBuilder(
-                serviceDefaults -> ApacheHttpClient.builder()
-                    // 100 balances burst headroom against file-descriptor exhaustion under concurrent executions.
-                    .maxConnections(100)
-                    .connectionTimeout(Duration.ofSeconds(10))
-                    .build()
-            );
+            .httpClientBuilder(apacheHttpClientBuilder(clientConfig));
 
         return configureClient(clientConfig, builder);
     }
@@ -190,7 +260,7 @@ public class ConnectionUtils {
 
         builder
             // Use the httpClientBuilder to delegate the lifecycle management of the HTTP client to the AWS SDK
-            .httpClientBuilder(serviceDefaults -> NettyNioAsyncHttpClient.builder().build());
+            .httpClientBuilder(nettyHttpClientBuilder(clientConfig));
         return configureClient(clientConfig, builder);
     }
 
@@ -205,11 +275,9 @@ public class ConnectionUtils {
         builder
             // Use the httpClientBuilder to delegate the lifecycle management of the HTTP client to the AWS SDK
             .httpClientBuilder(
-                serviceDefaults -> NettyNioAsyncHttpClient
-                    .builder()
+                nettyHttpClientBuilder(clientConfig)
                     .maxConcurrency(maxConcurrency)
                     .connectionAcquisitionTimeout(connectionAcquisitionTimeout)
-                    .build()
             );
         return configureClient(clientConfig, builder);
     }
