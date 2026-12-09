@@ -150,8 +150,8 @@ public class ConnectionUtils {
     }
 
     private static StsClientBuilder stsClientBuilder(final AbstractConnection.AwsClientConfig awsClientConfig) {
-        StsClientBuilder builder = StsClient.builder()
-            .httpClientBuilder(apacheHttpClientBuilder(awsClientConfig));
+        var builder = StsClient.builder()
+            .httpClientBuilder(serviceDefaults -> apacheHttpClientBuilder(awsClientConfig).build());
 
         final String stsEndpointOverride = awsClientConfig.stsEndpointOverride();
         if (StringUtils.isNotBlank(stsEndpointOverride)) {
@@ -167,6 +167,42 @@ public class ConnectionUtils {
         return builder;
     }
 
+    // An explicit proxy always wins: no JVM property / environment lookup, so no NO_PROXY bypass or foreign credentials.
+    static software.amazon.awssdk.http.apache.ProxyConfiguration apacheProxyConfiguration(final AbstractConnection.AwsProxyConfig proxy) {
+        var host = proxy.host().contains(":") ? "[" + proxy.host() + "]" : proxy.host();
+        return software.amazon.awssdk.http.apache.ProxyConfiguration.builder()
+            .endpoint(URI.create("http://" + host + ":" + proxy.port()))
+            .username(proxy.username())
+            .password(proxy.password())
+            .useSystemPropertyValues(false)
+            .useEnvironmentVariableValues(false)
+            .build();
+    }
+
+    static ProxyConfiguration nettyProxyConfiguration(final AbstractConnection.AwsProxyConfig proxy) {
+        return ProxyConfiguration.builder()
+            .host(proxy.host())
+            .port(proxy.port())
+            .scheme("http")
+            .username(proxy.username())
+            .password(proxy.password())
+            .useSystemPropertyValues(false)
+            .useEnvironmentVariableValues(false)
+            .build();
+    }
+
+    static S3CrtProxyConfiguration crtProxyConfiguration(final AbstractConnection.AwsProxyConfig proxy) {
+        return S3CrtProxyConfiguration.builder()
+            .host(proxy.host())
+            .port(proxy.port())
+            .scheme("http")
+            .username(proxy.username())
+            .password(proxy.password())
+            .useSystemPropertyValues(false)
+            .useEnvironmentVariableValues(false)
+            .build();
+    }
+
     /**
      * Apache HTTP client builder with the library pool defaults, routed through the configured proxy when there is one.
      * Pass the result to {@code httpClientBuilder(..)} so the SDK owns the client lifecycle.
@@ -179,16 +215,7 @@ public class ConnectionUtils {
 
         var proxy = clientConfig.proxy();
         if (proxy != null) {
-            builder.proxyConfiguration(
-                software.amazon.awssdk.http.apache.ProxyConfiguration.builder()
-                    .endpoint(URI.create("http://" + proxy.host() + ":" + proxy.port()))
-                    .username(proxy.username())
-                    .password(proxy.password())
-                    // The task value always wins: no NO_PROXY / http.nonProxyHosts bypass.
-                    .useSystemPropertyValues(false)
-                    .useEnvironmentVariableValues(false)
-                    .build()
-            );
+            builder.proxyConfiguration(apacheProxyConfiguration(proxy));
         }
         return builder;
     }
@@ -202,17 +229,7 @@ public class ConnectionUtils {
 
         var proxy = clientConfig.proxy();
         if (proxy != null) {
-            builder.proxyConfiguration(
-                ProxyConfiguration.builder()
-                    .host(proxy.host())
-                    .port(proxy.port())
-                    .scheme("http")
-                    .username(proxy.username())
-                    .password(proxy.password())
-                    .useSystemPropertyValues(false)
-                    .useEnvironmentVariableValues(false)
-                    .build()
-            );
+            builder.proxyConfiguration(nettyProxyConfiguration(proxy));
         }
         return builder;
     }
@@ -223,18 +240,7 @@ public class ConnectionUtils {
     public static S3CrtAsyncClientBuilder applyProxy(final AbstractConnection.AwsClientConfig clientConfig, final S3CrtAsyncClientBuilder builder) {
         var proxy = clientConfig.proxy();
         if (proxy != null) {
-            builder.httpConfiguration(
-                http -> http.proxyConfiguration(
-                    S3CrtProxyConfiguration.builder()
-                        .host(proxy.host())
-                        .port(proxy.port())
-                        .scheme("http")
-                        .username(proxy.username())
-                        .password(proxy.password())
-                        .useSystemPropertyValues(false)
-                        .build()
-                )
-            );
+            builder.httpConfiguration(http -> http.proxyConfiguration(crtProxyConfiguration(proxy)));
         }
         return builder;
     }
@@ -247,7 +253,7 @@ public class ConnectionUtils {
 
         builder
             // Use the httpClientBuilder to delegate the lifecycle management of the HTTP client to the AWS SDK
-            .httpClientBuilder(apacheHttpClientBuilder(clientConfig));
+            .httpClientBuilder(serviceDefaults -> apacheHttpClientBuilder(clientConfig).build());
 
         return configureClient(clientConfig, builder);
     }
@@ -260,7 +266,7 @@ public class ConnectionUtils {
 
         builder
             // Use the httpClientBuilder to delegate the lifecycle management of the HTTP client to the AWS SDK
-            .httpClientBuilder(nettyHttpClientBuilder(clientConfig));
+            .httpClientBuilder(serviceDefaults -> nettyHttpClientBuilder(clientConfig).build());
         return configureClient(clientConfig, builder);
     }
 
@@ -275,9 +281,10 @@ public class ConnectionUtils {
         builder
             // Use the httpClientBuilder to delegate the lifecycle management of the HTTP client to the AWS SDK
             .httpClientBuilder(
-                nettyHttpClientBuilder(clientConfig)
+                serviceDefaults -> nettyHttpClientBuilder(clientConfig)
                     .maxConcurrency(maxConcurrency)
                     .connectionAcquisitionTimeout(connectionAcquisitionTimeout)
+                    .build()
             );
         return configureClient(clientConfig, builder);
     }
@@ -309,21 +316,36 @@ public class ConnectionUtils {
      * S3-compatible endpoints on RFC-1918 private addresses (e.g. on-prem MinIO).
      */
     public static void rejectLinkLocalMetadataHost(final URI endpointOverride) {
-        String host = endpointOverride.getHost();
+        if (isLinkLocal(endpointOverride.getHost())) {
+            throw new IllegalArgumentException(
+                "Endpoint override '" + endpointOverride + "' resolves to a link-local address (169.254.0.0/16), " +
+                    "which is used by cloud instance-metadata services and is not allowed for security reasons."
+            );
+        }
+    }
+
+    /**
+     * Same guard as {@link #rejectLinkLocalMetadataHost(URI)} for a bare host, naming the offending property in the error.
+     */
+    public static void rejectLinkLocalMetadataHost(final String host, final String propertyName) {
+        if (isLinkLocal(host)) {
+            throw new IllegalArgumentException(
+                propertyName + " '" + host + "' resolves to a link-local address (169.254.0.0/16), " +
+                    "which is used by cloud instance-metadata services and is not allowed for security reasons."
+            );
+        }
+    }
+
+    private static boolean isLinkLocal(final String host) {
         if (host == null) {
-            return;
+            return false;
         }
         try {
-            InetAddress address = InetAddress.getByName(host);
-            byte[] octets = address.getAddress();
-            if (octets.length == 4 && (octets[0] & 0xFF) == 169 && (octets[1] & 0xFF) == 254) {
-                throw new IllegalArgumentException(
-                    "Endpoint override '" + endpointOverride + "' resolves to a link-local address (169.254.0.0/16), " +
-                        "which is used by cloud instance-metadata services and is not allowed for security reasons."
-                );
-            }
+            byte[] octets = InetAddress.getByName(host).getAddress();
+            return octets.length == 4 && (octets[0] & 0xFF) == 169 && (octets[1] & 0xFF) == 254;
         } catch (UnknownHostException e) {
             // Host doesn't resolve; let the AWS SDK surface the connection error downstream.
+            return false;
         }
     }
 }

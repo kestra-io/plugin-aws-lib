@@ -17,6 +17,7 @@ import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.core.exception.SdkException;
+import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.sts.StsClient;
@@ -25,6 +26,7 @@ import software.amazon.awssdk.services.sts.auth.StsAssumeRoleWithWebIdentityCred
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.nullValue;
@@ -251,7 +253,6 @@ class ConnectionUtilsTest {
         assertDoesNotThrow(() -> ConnectionUtils.configureClient(config, StsClient.builder()));
     }
 
-    // --- proxy ---
     private static final String PROXY_USER = "proxy-user";
     private static final String PROXY_PASSWORD = "proxy-secret";
     private static final String S3_ENDPOINT = "http://s3.proxy-test.invalid:9000";
@@ -349,7 +350,7 @@ class ConnectionUtilsTest {
                 config,
                 S3AsyncClient.crtBuilder()
                     .credentialsProvider(ConnectionUtils.credentialsProvider(config))
-                    .region(software.amazon.awssdk.regions.Region.US_EAST_1)
+                    .region(Region.US_EAST_1)
                     .endpointOverride(URI.create(S3_ENDPOINT))
                     .forcePathStyle(true)
             );
@@ -367,8 +368,55 @@ class ConnectionUtilsTest {
 
         assertDoesNotThrow(() -> ConnectionUtils.apacheHttpClientBuilder(config).build().close());
         assertDoesNotThrow(() -> ConnectionUtils.nettyHttpClientBuilder(config).build().close());
-        var crt = software.amazon.awssdk.services.s3.S3AsyncClient.crtBuilder();
+        var crt = S3AsyncClient.crtBuilder();
         assertThat(ConnectionUtils.applyProxy(config, crt) == crt, is(true));
         assertThat(config.proxy(), nullValue());
+    }
+
+    @Test
+    void proxyConfigurations_shouldIgnoreJvmProxyPropertiesAndCarryTheExplicitValues() {
+        var props = new String[]{"http.proxyHost", "http.proxyPort", "http.proxyUser", "http.proxyPassword", "http.nonProxyHosts", "https.proxyHost", "https.proxyPort", "https.proxyUser", "https.proxyPassword"};
+        var values = new String[]{"jvm-proxy", "9999", "jvm-user", "jvm-pass", "*", "jvm-proxy", "9999", "jvm-user", "jvm-pass"};
+        for (var i = 0; i < props.length; i++) {
+            System.setProperty(props[i], values[i]);
+        }
+        try {
+            var anonymous = new AbstractConnection.AwsProxyConfig("proxy.example.com", 3128, null, null);
+            var apache = ConnectionUtils.apacheProxyConfiguration(anonymous);
+            var netty = ConnectionUtils.nettyProxyConfiguration(anonymous);
+            var crt = ConnectionUtils.crtProxyConfiguration(anonymous);
+
+            assertThat(apache.host(), is("proxy.example.com"));
+            assertThat(apache.port(), is(3128));
+            assertThat(netty.host(), is("proxy.example.com"));
+            assertThat(crt.host(), is("proxy.example.com"));
+            assertThat(crt.port(), is(3128));
+            for (var username : new String[]{apache.username(), netty.username(), crt.username()}) {
+                assertThat(username, nullValue());
+            }
+            assertThat(apache.nonProxyHosts(), is(empty()));
+            assertThat(netty.nonProxyHosts(), is(empty()));
+            assertThat(crt.nonProxyHosts(), is(empty()));
+        } finally {
+            for (var prop : props) {
+                System.clearProperty(prop);
+            }
+        }
+    }
+
+    @Test
+    void apacheProxyConfiguration_shouldWrapIpv6HostsInTheEndpoint() {
+        var apache = ConnectionUtils.apacheProxyConfiguration(new AbstractConnection.AwsProxyConfig("::1", 3128, null, null));
+
+        assertThat(apache.host(), is("[::1]"));
+        assertThat(apache.port(), is(3128));
+    }
+
+    @Test
+    void rejectLinkLocalMetadataHost_shouldRejectTheMetadataRangeForABareHostAndNameTheProperty() {
+        var exception = assertThrows(IllegalArgumentException.class, () -> ConnectionUtils.rejectLinkLocalMetadataHost("169.254.169.254", "proxy.address"));
+
+        assertThat(exception.getMessage(), containsString("proxy.address"));
+        assertDoesNotThrow(() -> ConnectionUtils.rejectLinkLocalMetadataHost("10.0.0.1", "proxy.address"));
     }
 }

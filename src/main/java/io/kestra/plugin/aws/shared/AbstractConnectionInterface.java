@@ -141,25 +141,43 @@ public interface AbstractConnectionInterface {
             return null;
         }
 
-        final var address = runContext.render(proxy.getAddress()).as(String.class).filter(value -> !value.isBlank()).orElse(null);
-        if (address == null) {
+        final var rRawAddress = runContext.render(proxy.getAddress()).as(String.class).filter(value -> !value.isBlank()).orElse(null);
+        if (rRawAddress == null) {
             return null;
         }
+        final var rAddress = normalizeProxyAddress(rRawAddress);
+        ConnectionUtils.rejectLinkLocalMetadataHost(rAddress, "proxy.address");
 
-        final var type = runContext.render(proxy.getType()).as(Proxy.Type.class).orElse(Proxy.Type.HTTP);
-        if (type == Proxy.Type.SOCKS) {
+        final var rType = runContext.render(proxy.getType()).as(Proxy.Type.class).orElse(Proxy.Type.HTTP);
+        if (rType == Proxy.Type.SOCKS) {
             throw new IllegalArgumentException("proxy.type SOCKS is not supported by the AWS SDK clients: use HTTP.");
         }
-        if (type == Proxy.Type.DIRECT) {
+        if (rType == Proxy.Type.DIRECT) {
             throw new IllegalArgumentException("proxy.address is set but proxy.type is DIRECT: set proxy.type to HTTP.");
         }
 
-        final var port = runContext.render(proxy.getPort()).as(Integer.class)
+        final var rPort = runContext.render(proxy.getPort()).as(Integer.class)
             .orElseThrow(() -> new IllegalArgumentException("proxy.port is required when proxy.address is set."));
-        final var username = runContext.render(proxy.getUsername()).as(String.class).filter(value -> !value.isBlank()).orElse(null);
-        final var password = username == null ? null : runContext.render(proxy.getPassword()).as(String.class).orElse("");
+        if (rPort < 1 || rPort > 65535) {
+            throw new IllegalArgumentException("proxy.port must be between 1 and 65535, got " + rPort + ".");
+        }
+        final var rUsername = runContext.render(proxy.getUsername()).as(String.class).filter(value -> !value.isBlank()).orElse(null);
+        final var rPassword = rUsername == null ? null : runContext.render(proxy.getPassword()).as(String.class).orElse("");
 
-        return new AbstractConnection.AwsProxyConfig(address, port, username, password);
+        return new AbstractConnection.AwsProxyConfig(rAddress, rPort, rUsername, rPassword);
+    }
+
+    private static String normalizeProxyAddress(final String rawAddress) {
+        var address = rawAddress.trim();
+        if (address.startsWith("[") && address.endsWith("]")) {
+            address = address.substring(1, address.length() - 1);
+        }
+        var colons = address.chars().filter(c -> c == ':').count();
+        // A single colon is a host:port pair, an IPv6 literal has at least two.
+        if (address.isEmpty() || address.contains("/") || colons == 1 || address.chars().anyMatch(Character::isWhitespace)) {
+            throw new IllegalArgumentException("proxy.address must be a host name or IP, without scheme or path: got '" + rawAddress.trim() + "'. Set the port in proxy.port.");
+        }
+        return address;
     }
 
     // Bypasses the render cache: an oidcToken() token lives minutes while a task may run for hours.

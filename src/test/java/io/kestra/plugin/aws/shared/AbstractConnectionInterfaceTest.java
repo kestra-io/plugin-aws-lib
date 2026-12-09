@@ -187,4 +187,43 @@ class AbstractConnectionInterfaceTest {
         assertThat(withProxy.withStsRoleSessionDuration(Duration.ofHours(1)).proxy(), is(proxy));
         assertThat(withProxy.withStsRoleSessionDuration(Duration.ofHours(1)).webIdentityToken(), is("token"));
     }
+
+    private AbstractConnection.AwsProxyConfig renderAddress(String address, int port) throws Exception {
+        var proxy = proxyBuilder().address(Property.ofValue(address)).port(Property.ofValue(port)).build();
+        return connectionWith(proxy).awsClientConfig(runContextFactory.of()).proxy();
+    }
+
+    @Test
+    void awsClientConfig_shouldTrimTheProxyAddress() throws Exception {
+        assertThat(renderAddress("  proxy.example.com  ", 3128).host(), is("proxy.example.com"));
+    }
+
+    @Test
+    void awsClientConfig_shouldAcceptIpv6LiteralsWithOrWithoutBrackets() throws Exception {
+        assertThat(renderAddress("::1", 3128).host(), is("::1"));
+        assertThat(renderAddress("[::1]", 3128).host(), is("::1"));
+    }
+
+    @Test
+    void awsClientConfig_shouldRejectASchemeOrPathInTheProxyAddress() {
+        for (var address : new String[]{"http://proxy.example.com", "proxy.example.com/path", "proxy.example.com:3128"}) {
+            var exception = assertThrows(IllegalArgumentException.class, () -> renderAddress(address, 3128));
+            assertThat(exception.getMessage(), containsString("proxy.address must be a host name or IP, without scheme or path"));
+        }
+    }
+
+    @Test
+    void awsClientConfig_shouldRejectAProxyInTheLinkLocalRange() {
+        var exception = assertThrows(IllegalArgumentException.class, () -> renderAddress("169.254.169.254", 3128));
+
+        assertThat(exception.getMessage(), containsString("proxy.address"));
+    }
+
+    @Test
+    void awsClientConfig_shouldRejectAPortOutOfRange() {
+        for (var port : new int[]{0, -1, 65536}) {
+            var exception = assertThrows(IllegalArgumentException.class, () -> renderAddress("proxy", port));
+            assertThat(exception.getMessage(), containsString("proxy.port must be between 1 and 65535"));
+        }
+    }
 }
