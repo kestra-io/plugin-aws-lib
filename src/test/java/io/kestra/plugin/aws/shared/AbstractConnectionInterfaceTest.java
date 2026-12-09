@@ -213,6 +213,17 @@ class AbstractConnectionInterfaceTest {
     }
 
     @Test
+    void awsClientConfig_shouldRejectCredentialsInTheProxyAddressWithoutEchoingThem() {
+        for (var address : new String[]{"user:pass@proxy", "user@proxy", "http://user:secret@proxy"}) {
+            var exception = assertThrows(IllegalArgumentException.class, () -> renderAddress(address, 3128));
+            assertThat(exception.getMessage(), containsString("proxy.address must be a host name or IP, without scheme or path"));
+            assertThat(exception.getMessage(), not(containsString("secret")));
+            assertThat(exception.getMessage(), not(containsString("user:pass")));
+            assertThat(exception.getMessage(), not(containsString("@")));
+        }
+    }
+
+    @Test
     void awsClientConfig_shouldRejectAProxyInTheLinkLocalRange() {
         var exception = assertThrows(IllegalArgumentException.class, () -> renderAddress("169.254.169.254", 3128));
 

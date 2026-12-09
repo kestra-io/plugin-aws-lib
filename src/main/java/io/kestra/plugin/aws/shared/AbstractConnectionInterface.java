@@ -174,8 +174,8 @@ public interface AbstractConnectionInterface {
         }
         var colons = address.chars().filter(c -> c == ':').count();
         // A single colon is a host:port pair, an IPv6 literal has at least two.
-        if (address.isEmpty() || address.contains("/") || address.contains("[") || address.contains("]") || colons == 1 || address.chars().anyMatch(Character::isWhitespace)) {
-            throw new IllegalArgumentException("proxy.address must be a host name or IP, without scheme or path: got '" + rawAddress.trim() + "'. Set the port in proxy.port.");
+        if (address.isEmpty() || address.contains("/") || address.contains("@") || address.contains("[") || address.contains("]") || colons == 1 || address.chars().anyMatch(Character::isWhitespace)) {
+            throw new IllegalArgumentException("proxy.address must be a host name or IP, without scheme or path, credentials, port or brackets around a host name. Set the port in proxy.port and credentials in proxy.username/proxy.password.");
         }
         return address;
     }
