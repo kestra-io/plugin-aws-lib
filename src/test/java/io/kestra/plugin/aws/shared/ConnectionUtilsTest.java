@@ -394,6 +394,10 @@ class ConnectionUtilsTest {
             for (var username : new String[]{apache.username(), netty.username(), crt.username()}) {
                 assertThat(username, nullValue());
             }
+            assertThat(apache.password(), nullValue());
+            assertThat(netty.password(), nullValue());
+            assertThat(crt.password(), nullValue());
+            assertThat(crt.isUseEnvironmentVariableValues(), is(false));
             assertThat(apache.nonProxyHosts(), is(empty()));
             assertThat(netty.nonProxyHosts(), is(empty()));
             assertThat(crt.nonProxyHosts(), is(empty()));

@@ -206,7 +206,7 @@ class AbstractConnectionInterfaceTest {
 
     @Test
     void awsClientConfig_shouldRejectASchemeOrPathInTheProxyAddress() {
-        for (var address : new String[]{"http://proxy.example.com", "proxy.example.com/path", "proxy.example.com:3128"}) {
+        for (var address : new String[]{"http://proxy.example.com", "proxy.example.com/path", "proxy.example.com:3128", "[::1]:3128"}) {
             var exception = assertThrows(IllegalArgumentException.class, () -> renderAddress(address, 3128));
             assertThat(exception.getMessage(), containsString("proxy.address must be a host name or IP, without scheme or path"));
         }

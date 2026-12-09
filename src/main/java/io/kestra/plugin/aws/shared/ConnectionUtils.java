@@ -341,7 +341,7 @@ public class ConnectionUtils {
             return false;
         }
         try {
-            byte[] octets = InetAddress.getByName(host).getAddress();
+            var octets = InetAddress.getByName(host).getAddress();
             return octets.length == 4 && (octets[0] & 0xFF) == 169 && (octets[1] & 0xFF) == 254;
         } catch (UnknownHostException e) {
             // Host doesn't resolve; let the AWS SDK surface the connection error downstream.
