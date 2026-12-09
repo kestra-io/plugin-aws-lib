@@ -3,6 +3,7 @@ package io.kestra.plugin.aws.shared;
 import java.net.Proxy;
 import java.time.Duration;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 
@@ -236,5 +237,41 @@ class AbstractConnectionInterfaceTest {
             var exception = assertThrows(IllegalArgumentException.class, () -> renderAddress("proxy", port));
             assertThat(exception.getMessage(), containsString("proxy.port must be between 1 and 65535"));
         }
+    }
+
+    @Test
+    void awsClientConfigToString_shouldMaskSecretsWithoutCallingTheTokenSupplier() {
+        var supplierCalls = new AtomicInteger();
+        var config = new AbstractConnection.AwsClientConfig(
+            "AKIA-ACCESS", "secret-key-value", "session-token-value", "arn:aws:iam::123456789012:role/demo", "ext-id", "session-name",
+            "https://sts.example.com", Duration.ofSeconds(900), "eu-west-1", "https://s3.example.com", "web-identity-value",
+            () -> {
+                supplierCalls.incrementAndGet();
+                throw new IllegalStateException("must not be called");
+            },
+            new AbstractConnection.AwsProxyConfig("proxy.example.com", 3128, "proxy-user", "proxy-password-value")
+        );
+
+        var rendered = config.toString();
+
+        for (var secret : new String[]{"AKIA-ACCESS", "secret-key-value", "session-token-value", "web-identity-value", "proxy-password-value"}) {
+            assertThat(rendered, not(containsString(secret)));
+        }
+        assertThat(rendered, containsString("eu-west-1"));
+        assertThat(rendered, containsString("arn:aws:iam::123456789012:role/demo"));
+        assertThat(rendered, containsString("proxy.example.com"));
+        assertThat(rendered, containsString("accessKeyId=****"));
+        assertThat(rendered, containsString("webIdentityTokenSupplier=set"));
+        assertThat(supplierCalls.get(), is(0));
+    }
+
+    @Test
+    void awsClientConfigToString_shouldShowNullForUnsetSecrets() {
+        var config = new AbstractConnection.AwsClientConfig(null, null, null, null, null, null, null, Duration.ofSeconds(900), "us-east-1", null, null, null);
+
+        assertThat(config.toString(), allOf(
+            containsString("accessKeyId=null"), containsString("secretKeyId=null"), containsString("sessionToken=null"),
+            containsString("webIdentityToken=null"), containsString("webIdentityTokenSupplier=null"), containsString("proxy=null")
+        ));
     }
 }

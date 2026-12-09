@@ -133,6 +133,27 @@ public abstract class AbstractConnection extends Task implements AbstractConnect
             this(accessKeyId, secretKeyId, sessionToken, stsRoleArn, stsRoleExternalId, stsRoleSessionName, stsEndpointOverride, stsRoleSessionDuration, region, endpointOverride, null, null, null);
         }
 
+        @Override
+        public String toString() {
+            return "AwsClientConfig[accessKeyId=" + mask(accessKeyId)
+                + ", secretKeyId=" + mask(secretKeyId)
+                + ", sessionToken=" + mask(sessionToken)
+                + ", stsRoleArn=" + stsRoleArn
+                + ", stsRoleExternalId=" + stsRoleExternalId
+                + ", stsRoleSessionName=" + stsRoleSessionName
+                + ", stsEndpointOverride=" + stsEndpointOverride
+                + ", stsRoleSessionDuration=" + stsRoleSessionDuration
+                + ", region=" + region
+                + ", endpointOverride=" + endpointOverride
+                + ", webIdentityToken=" + mask(webIdentityToken)
+                + ", webIdentityTokenSupplier=" + (webIdentityTokenSupplier == null ? null : "set")
+                + ", proxy=" + proxy + "]";
+        }
+
+        private static String mask(@Nullable final String secret) {
+            return secret == null ? null : "****";
+        }
+
         public AwsClientConfig withStsRoleSessionDuration(final Duration stsRoleSessionDuration) {
             return new AwsClientConfig(accessKeyId, secretKeyId, sessionToken, stsRoleArn, stsRoleExternalId, stsRoleSessionName, stsEndpointOverride, stsRoleSessionDuration, region, endpointOverride, webIdentityToken, webIdentityTokenSupplier, proxy);
         }
