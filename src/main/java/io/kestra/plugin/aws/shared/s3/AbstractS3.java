@@ -59,7 +59,7 @@ public interface AbstractS3 extends AbstractConnectionInterface {
                 ConnectionUtils.rejectLinkLocalMetadataHost(endpointOverride);
                 s3ClientBuilder.endpointOverride(endpointOverride);
             }
-            return s3ClientBuilder.build();
+            return ConnectionUtils.applyProxy(clientConfig, s3ClientBuilder).build();
         }
     }
 }

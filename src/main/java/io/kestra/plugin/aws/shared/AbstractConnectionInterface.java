@@ -1,9 +1,11 @@
 package io.kestra.plugin.aws.shared;
 
+import java.net.Proxy;
 import java.time.Duration;
 
 import io.kestra.core.exceptions.IllegalVariableEvaluationException;
 import io.kestra.core.exceptions.KestraRuntimeException;
+import io.kestra.core.http.client.configurations.ProxyConfiguration;
 import io.kestra.core.models.annotations.PluginProperty;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.runners.RunContext;
@@ -94,6 +96,27 @@ public interface AbstractConnectionInterface {
     @PluginProperty(group = "advanced")
     Property<String> getEndpointOverride();
 
+    @Schema(
+        title = "HTTP proxy used by the AWS clients this connection builds",
+        description = """
+            Routes the AWS SDK calls made by the clients this connection builds, including STS, through an HTTP proxy. The proxy is used only when `address` is set, and `port` is then required.
+            `type` defaults to `DIRECT` and must be set to `HTTP`: `DIRECT` and `SOCKS` are rejected when `address` is set. When `username` is set, it is sent to the proxy with the optional `password` using Basic authentication.
+            When a proxy is set, the JVM proxy properties and the `HTTP_PROXY` / `NO_PROXY` environment variables are ignored.
+
+            ```yaml
+            proxy:
+              type: HTTP
+              address: proxy.example.com
+              port: 3128
+              username: "{{ secret('PROXY_USERNAME') }}"
+              password: "{{ secret('PROXY_PASSWORD') }}"
+            ```"""
+    )
+    @PluginProperty(group = "connection")
+    default ProxyConfiguration getProxy() {
+        return null;
+    }
+
     default AbstractConnection.AwsClientConfig awsClientConfig(final RunContext runContext) throws IllegalVariableEvaluationException {
         return new AbstractConnection.AwsClientConfig(
             runContext.render(this.getAccessKeyId()).as(String.class).orElse(null),
@@ -107,8 +130,54 @@ public interface AbstractConnectionInterface {
             runContext.render(this.getRegion()).as(String.class).orElse(null),
             runContext.render(this.getEndpointOverride()).as(String.class).orElse(null),
             null,
-            this.getWebIdentityToken() == null ? null : () -> freshWebIdentityToken(runContext)
+            this.getWebIdentityToken() == null ? null : () -> freshWebIdentityToken(runContext),
+            renderProxy(runContext)
         );
+    }
+
+    private AbstractConnection.AwsProxyConfig renderProxy(final RunContext runContext) throws IllegalVariableEvaluationException {
+        final var proxy = this.getProxy();
+        if (proxy == null) {
+            return null;
+        }
+
+        final var rRawAddress = runContext.render(proxy.getAddress()).as(String.class).filter(value -> !value.isBlank()).orElse(null);
+        if (rRawAddress == null) {
+            return null;
+        }
+        final var rAddress = normalizeProxyAddress(rRawAddress);
+        ConnectionUtils.rejectLinkLocalMetadataHost(rAddress, "proxy.address");
+
+        final var rType = runContext.render(proxy.getType()).as(Proxy.Type.class).orElse(Proxy.Type.HTTP);
+        if (rType == Proxy.Type.SOCKS) {
+            throw new IllegalArgumentException("proxy.type SOCKS is not supported by the AWS SDK clients: use HTTP.");
+        }
+        if (rType == Proxy.Type.DIRECT) {
+            throw new IllegalArgumentException("proxy.address is set but proxy.type is DIRECT: set proxy.type to HTTP.");
+        }
+
+        final var rPort = runContext.render(proxy.getPort()).as(Integer.class)
+            .orElseThrow(() -> new IllegalArgumentException("proxy.port is required when proxy.address is set."));
+        if (rPort < 1 || rPort > 65535) {
+            throw new IllegalArgumentException("proxy.port must be between 1 and 65535, got " + rPort + ".");
+        }
+        final var rUsername = runContext.render(proxy.getUsername()).as(String.class).filter(value -> !value.isBlank()).orElse(null);
+        final var rPassword = rUsername == null ? null : runContext.render(proxy.getPassword()).as(String.class).orElse("");
+
+        return new AbstractConnection.AwsProxyConfig(rAddress, rPort, rUsername, rPassword);
+    }
+
+    private static String normalizeProxyAddress(final String rawAddress) {
+        var address = rawAddress.trim();
+        if (address.startsWith("[") && address.endsWith("]")) {
+            address = address.substring(1, address.length() - 1);
+        }
+        var colons = address.chars().filter(c -> c == ':').count();
+        // A single colon is a host:port pair, an IPv6 literal has at least two.
+        if (address.isEmpty() || address.contains("/") || address.contains("@") || address.contains("[") || address.contains("]") || colons == 1 || address.chars().anyMatch(Character::isWhitespace)) {
+            throw new IllegalArgumentException("proxy.address must be a host name or IP, without scheme or path, credentials, port or brackets around a host name. Set the port in proxy.port and credentials in proxy.username/proxy.password.");
+        }
+        return address;
     }
 
     // Bypasses the render cache: an oidcToken() token lives minutes while a task may run for hours.
