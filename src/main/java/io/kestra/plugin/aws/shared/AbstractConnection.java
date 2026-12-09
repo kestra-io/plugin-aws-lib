@@ -84,6 +84,10 @@ public abstract class AbstractConnection extends Task implements AbstractConnect
             }
         }
 
+        /**
+         * @deprecated drops the proxy; use the canonical constructor, or copy a config with {@link #withStsRoleSessionDuration(Duration)} or {@link #withProxy(AwsProxyConfig)}.
+         */
+        @Deprecated
         public AwsClientConfig(
             @Nullable String accessKeyId,
             @Nullable String secretKeyId,
@@ -100,6 +104,10 @@ public abstract class AbstractConnection extends Task implements AbstractConnect
             this(accessKeyId, secretKeyId, sessionToken, stsRoleArn, stsRoleExternalId, stsRoleSessionName, stsEndpointOverride, stsRoleSessionDuration, region, endpointOverride, webIdentityToken, webIdentityTokenSupplier, null);
         }
 
+        /**
+         * @deprecated drops the proxy; use the canonical constructor, or copy a config with {@link #withStsRoleSessionDuration(Duration)} or {@link #withProxy(AwsProxyConfig)}.
+         */
+        @Deprecated
         public AwsClientConfig(
             @Nullable String accessKeyId,
             @Nullable String secretKeyId,
@@ -116,7 +124,7 @@ public abstract class AbstractConnection extends Task implements AbstractConnect
         }
 
         /**
-         * @deprecated drops the web identity token; to copy a config with a different session duration use {@link #withStsRoleSessionDuration(Duration)}.
+         * @deprecated drops the web identity token and the proxy; use the canonical constructor, or copy a config with {@link #withStsRoleSessionDuration(Duration)} or {@link #withProxy(AwsProxyConfig)}.
          */
         @Deprecated
         public AwsClientConfig(

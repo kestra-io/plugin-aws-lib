@@ -148,6 +148,14 @@ class AbstractConnectionInterfaceTest {
     }
 
     @Test
+    void awsClientConfig_shouldRejectAnOmittedTypeBecauseTheCoreBuilderDefaultsToDirect() {
+        var proxy = ProxyConfiguration.builder().address(Property.ofValue("proxy")).port(Property.ofValue(8080)).build();
+
+        var exception = assertThrows(IllegalArgumentException.class, () -> connectionWith(proxy).awsClientConfig(runContextFactory.of()));
+        assertThat(exception.getMessage(), containsString("proxy.type is DIRECT"));
+    }
+
+    @Test
     void awsClientConfig_shouldRejectSocks() {
         var proxy = ProxyConfiguration.builder().type(Property.ofValue(Proxy.Type.SOCKS)).address(Property.ofValue("proxy")).port(Property.ofValue(1080)).build();
 

@@ -97,10 +97,10 @@ public interface AbstractConnectionInterface {
     Property<String> getEndpointOverride();
 
     @Schema(
-        title = "HTTP proxy used for all AWS calls",
+        title = "HTTP proxy used by the AWS clients this connection builds",
         description = """
-            Routes the AWS SDK calls, including STS, through an HTTP proxy. The proxy is used only when `address` is set, and `port` is then required.
-            `type` must be `HTTP`: `DIRECT` and `SOCKS` are rejected. When `username` is set, it is sent to the proxy with the optional `password` using Basic authentication.
+            Routes the AWS SDK calls made by the clients this connection builds, including STS, through an HTTP proxy. The proxy is used only when `address` is set, and `port` is then required.
+            `type` defaults to `DIRECT` and must be set to `HTTP`: `DIRECT` and `SOCKS` are rejected when `address` is set. When `username` is set, it is sent to the proxy with the optional `password` using Basic authentication.
             When a proxy is set, the JVM proxy properties and the `HTTP_PROXY` / `NO_PROXY` environment variables are ignored.
 
             ```yaml
