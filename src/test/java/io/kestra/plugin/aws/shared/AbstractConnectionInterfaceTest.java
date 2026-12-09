@@ -223,7 +223,7 @@ class AbstractConnectionInterfaceTest {
 
     @Test
     void awsClientConfig_shouldRejectCredentialsInTheProxyAddressWithoutEchoingThem() {
-        for (var address : new String[]{"user:pass@proxy", "user@proxy", "http://user:secret@proxy"}) {
+        for (var address : new String[]{"user:pass@proxy", "user@proxy", "http://user:secret@proxy"}) { // trufflehog:ignore
             var exception = assertThrows(IllegalArgumentException.class, () -> renderAddress(address, 3128));
             assertThat(exception.getMessage(), containsString("proxy.address must be a host name or IP, without scheme or path"));
             assertThat(exception.getMessage(), not(containsString("secret")));
