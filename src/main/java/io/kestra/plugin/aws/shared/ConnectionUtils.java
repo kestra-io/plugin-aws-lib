@@ -47,11 +47,7 @@ public class ConnectionUtils {
             return new StsClientClosingCredentialsProvider(stsAssumeRoleCredentialsProvider(awsClientConfig, stsClient), stsClient);
         }
 
-        // StaticCredentialsProvider
-        if (
-            StringUtils.isNotEmpty(awsClientConfig.accessKeyId()) &&
-                StringUtils.isNotEmpty(awsClientConfig.secretKeyId())
-        ) {
+        if (hasStaticKeys(awsClientConfig)) {
             return staticCredentialsProvider(awsClientConfig);
         }
 
@@ -147,10 +143,14 @@ public class ConnectionUtils {
 
     public static StsClient stsClient(final AbstractConnection.AwsClientConfig awsClientConfig) {
         var builder = stsClientBuilder(awsClientConfig);
-        if (StringUtils.isNotEmpty(awsClientConfig.accessKeyId()) && StringUtils.isNotEmpty(awsClientConfig.secretKeyId())) {
+        if (hasStaticKeys(awsClientConfig)) {
             builder.credentialsProvider(staticCredentialsProvider(awsClientConfig));
         }
         return builder.build();
+    }
+
+    private static boolean hasStaticKeys(final AbstractConnection.AwsClientConfig awsClientConfig) {
+        return StringUtils.isNotEmpty(awsClientConfig.accessKeyId()) && StringUtils.isNotEmpty(awsClientConfig.secretKeyId());
     }
 
     private static StsClientBuilder stsClientBuilder(final AbstractConnection.AwsClientConfig awsClientConfig) {

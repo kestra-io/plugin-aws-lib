@@ -10,6 +10,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpServer;
 
 import org.junit.jupiter.api.AfterEach;
@@ -269,14 +270,13 @@ class ConnectionUtilsTest {
         <AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleResult><Credentials><AccessKeyId>ASIAPROXYTEST</AccessKeyId><SecretAccessKey>assumed-secret</SecretAccessKey><SessionToken>assumed-token</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials><AssumedRoleUser><AssumedRoleId>AROA:session</AssumedRoleId><Arn>arn:aws:sts::123456789012:assumed-role/demo/session</Arn></AssumedRoleUser></AssumeRoleResult><ResponseMetadata><RequestId>req</RequestId></ResponseMetadata></AssumeRoleResponse>""";
 
     @BeforeEach
-    void setStaticCredentials() {
-        // Without keys in the config, the STS client of an assume-role config signs with the default provider chain.
-        System.setProperty("aws.accessKeyId", "AKIAPROXYTEST");
-        System.setProperty("aws.secretAccessKey", "proxy-test-secret");
+    void setDefaultChainCredentials() {
+        System.setProperty("aws.accessKeyId", "AKIADEFAULTCHAIN");
+        System.setProperty("aws.secretAccessKey", "default-chain-secret");
     }
 
     @AfterEach
-    void clearStaticCredentials() {
+    void clearDefaultChainCredentials() {
         System.clearProperty("aws.accessKeyId");
         System.clearProperty("aws.secretAccessKey");
     }
@@ -432,14 +432,25 @@ class ConnectionUtilsTest {
 
     @Test
     void credentialsProvider_shouldSignAssumeRoleWithTheConfiguredStaticKeys() throws Exception {
-        System.setProperty("aws.accessKeyId", "AKIADEFAULTCHAIN");
-        System.setProperty("aws.secretAccessKey", "default-chain-secret");
-        var authorization = new AtomicReference<String>();
-        var securityToken = new AtomicReference<String>();
+        var headers = assumeRoleRequestHeaders("AKIACONFIGURED", "configured-secret", "configured-session-token");
+
+        assertThat(headers.getFirst("Authorization"), containsString("Credential=AKIACONFIGURED/"));
+        assertThat(headers.getFirst("X-Amz-Security-Token"), is("configured-session-token"));
+    }
+
+    @Test
+    void credentialsProvider_shouldSignAssumeRoleWithTheDefaultChainWithoutStaticKeys() throws Exception {
+        var headers = assumeRoleRequestHeaders(null, null, null);
+
+        assertThat(headers.getFirst("Authorization"), containsString("Credential=AKIADEFAULTCHAIN/"));
+        assertThat(headers.getFirst("X-Amz-Security-Token"), nullValue());
+    }
+
+    private static Headers assumeRoleRequestHeaders(String accessKeyId, String secretKeyId, String sessionToken) throws Exception {
+        var headers = new AtomicReference<Headers>();
         var server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
         server.createContext("/", exchange -> {
-            authorization.set(exchange.getRequestHeaders().getFirst("Authorization"));
-            securityToken.set(exchange.getRequestHeaders().getFirst("X-Amz-Security-Token"));
+            headers.set(exchange.getRequestHeaders());
             exchange.getRequestBody().readAllBytes();
             var body = ASSUME_ROLE_XML.getBytes(StandardCharsets.UTF_8);
             exchange.sendResponseHeaders(200, body.length);
@@ -449,19 +460,13 @@ class ConnectionUtilsTest {
         server.start();
         try {
             var config = new AbstractConnection.AwsClientConfig(
-                "AKIACONFIGURED", "configured-secret", "configured-session-token", "arn:aws:iam::123456789012:role/demo", null, null,
-                "http://127.0.0.1:" + server.getAddress().getPort(), Duration.ofSeconds(900), "us-east-1", null, null
+                accessKeyId, secretKeyId, sessionToken, "arn:aws:iam::123456789012:role/demo", null, null,
+                "http://127.0.0.1:%d".formatted(server.getAddress().getPort()), Duration.ofSeconds(900), "us-east-1", null, null
             );
-
-            var provider = ConnectionUtils.credentialsProvider(config);
-            try {
+            try (var provider = (StsClientClosingCredentialsProvider) ConnectionUtils.credentialsProvider(config)) {
                 assertThat(provider.resolveCredentials().accessKeyId(), is("ASIAPROXYTEST"));
-            } finally {
-                ((AutoCloseable) provider).close();
             }
-
-            assertThat(authorization.get(), containsString("Credential=AKIACONFIGURED/"));
-            assertThat(securityToken.get(), is("configured-session-token"));
+            return headers.get();
         } finally {
             server.stop(0);
         }
