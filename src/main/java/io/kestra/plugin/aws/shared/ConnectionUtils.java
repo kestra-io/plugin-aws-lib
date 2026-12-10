@@ -4,6 +4,7 @@ import java.net.InetAddress;
 import java.net.URI;
 import java.net.UnknownHostException;
 import java.time.Duration;
+import java.util.function.Supplier;
 
 import org.apache.commons.lang3.StringUtils;
 
@@ -14,10 +15,14 @@ import software.amazon.awssdk.awscore.AwsClient;
 import software.amazon.awssdk.awscore.client.builder.AwsAsyncClientBuilder;
 import software.amazon.awssdk.awscore.client.builder.AwsClientBuilder;
 import software.amazon.awssdk.awscore.client.builder.AwsSyncClientBuilder;
+import software.amazon.awssdk.awscore.retry.AwsRetryStrategy;
+import software.amazon.awssdk.core.SdkSystemSetting;
+import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.http.apache.ApacheHttpClient;
 import software.amazon.awssdk.http.nio.netty.NettyNioAsyncHttpClient;
 import software.amazon.awssdk.http.nio.netty.ProxyConfiguration;
 import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.regions.providers.DefaultAwsRegionProviderChain;
 import software.amazon.awssdk.services.s3.S3CrtAsyncClientBuilder;
 import software.amazon.awssdk.services.s3.crt.S3CrtProxyConfiguration;
 import software.amazon.awssdk.services.sts.StsClient;
@@ -26,6 +31,8 @@ import software.amazon.awssdk.services.sts.auth.StsAssumeRoleCredentialsProvider
 import software.amazon.awssdk.services.sts.auth.StsAssumeRoleWithWebIdentityCredentialsProvider;
 import software.amazon.awssdk.services.sts.model.AssumeRoleRequest;
 import software.amazon.awssdk.services.sts.model.AssumeRoleWithWebIdentityRequest;
+import software.amazon.awssdk.services.sts.model.IdpCommunicationErrorException;
+import software.amazon.awssdk.utils.SdkAutoCloseable;
 
 public class ConnectionUtils {
     /**
@@ -43,6 +50,24 @@ public class ConnectionUtils {
         }
 
         if (StringUtils.isNotEmpty(awsClientConfig.stsRoleArn())) {
+            if (!hasStaticKeys(awsClientConfig) && awsClientConfig.proxy() != null) {
+                // Without static keys the AssumeRole call is signed with the default chain: resolve it through the proxy too.
+                // The SDK client does not own the provider it is given, so the wrapper closes it.
+                var baseProvider = defaultCredentialsProvider(awsClientConfig);
+                StsClient stsClient = null;
+                try {
+                    stsClient = stsClientBuilder(awsClientConfig).credentialsProvider(baseProvider).build();
+                    return new StsClientClosingCredentialsProvider(stsAssumeRoleCredentialsProvider(awsClientConfig, stsClient), stsClient, baseProvider);
+                } catch (RuntimeException e) {
+                    if (stsClient != null) {
+                        stsClient.close();
+                    }
+                    if (baseProvider instanceof SdkAutoCloseable closeable) {
+                        closeable.close();
+                    }
+                    throw e;
+                }
+            }
             var stsClient = stsClient(awsClientConfig);
             return new StsClientClosingCredentialsProvider(stsAssumeRoleCredentialsProvider(awsClientConfig, stsClient), stsClient);
         }
@@ -51,8 +76,60 @@ public class ConnectionUtils {
             return staticCredentialsProvider(awsClientConfig);
         }
 
-        // Otherwise, use DefaultCredentialsProvider
-        return DefaultCredentialsProvider.builder().build();
+        return defaultCredentialsProvider(awsClientConfig);
+    }
+
+    static AwsCredentialsProvider defaultCredentialsProvider(final AbstractConnection.AwsClientConfig awsClientConfig) {
+        return defaultCredentialsProvider(awsClientConfig, () -> proxiedWebIdentityStsClient(awsClientConfig));
+    }
+
+    /**
+     * Without a proxy this is the SDK default chain, unchanged. With one it is the same chain in the same order, except that
+     * the web identity entry (EKS IRSA) calls STS through the proxy. Container and instance-metadata credentials are link-local
+     * and stay direct. Profile-based role assumption, SSO and {@code credential_process} are built inside the SDK profile provider,
+     * which cannot take an injected client: they are not proxied.
+     */
+    static AwsCredentialsProvider defaultCredentialsProvider(final AbstractConnection.AwsClientConfig awsClientConfig, final Supplier<StsClient> webIdentityStsClient) {
+        if (awsClientConfig.proxy() == null) {
+            return DefaultCredentialsProvider.builder().build();
+        }
+
+        var chain = AwsCredentialsProviderChain.builder()
+            .reuseLastProviderEnabled(true)
+            .addCredentialsProvider(SystemPropertyCredentialsProvider.create())
+            .addCredentialsProvider(EnvironmentVariableCredentialsProvider.create());
+
+        // The SDK builder throws when these are missing, so skip the entry like the default chain does.
+        if (SdkSystemSetting.AWS_WEB_IDENTITY_TOKEN_FILE.getStringValue().isPresent() && SdkSystemSetting.AWS_ROLE_ARN.getStringValue().isPresent()) {
+            chain.addCredentialsProvider(new ProxiedWebIdentityCredentialsProvider(webIdentityStsClient));
+        }
+
+        return chain
+            .addCredentialsProvider(ProfileCredentialsProvider.create())
+            .addCredentialsProvider(ContainerCredentialsProvider.builder().build())
+            .addCredentialsProvider(InstanceProfileCredentialsProvider.create())
+            .build();
+    }
+
+    // Same client the SDK builds for IRSA (unsigned call, region fallback, retry on IdP errors), plus the task proxy.
+    private static StsClient proxiedWebIdentityStsClient(final AbstractConnection.AwsClientConfig awsClientConfig) {
+        var builder = stsClientBuilder(awsClientConfig)
+            .credentialsProvider(AnonymousCredentialsProvider.create())
+            .overrideConfiguration(o -> o.retryStrategy(
+                AwsRetryStrategy.defaultRetryStrategy().toBuilder().retryOnException(IdpCommunicationErrorException.class).build()
+            ));
+        if (awsClientConfig.region() == null) {
+            builder.region(fallbackRegion());
+        }
+        return builder.build();
+    }
+
+    private static Region fallbackRegion() {
+        try {
+            return new DefaultAwsRegionProviderChain().getRegion();
+        } catch (SdkClientException e) {
+            return Region.US_EAST_1;
+        }
     }
 
     public static StaticCredentialsProvider staticCredentialsProvider(final AbstractConnection.AwsClientConfig awsClientConfig) {
@@ -114,6 +191,7 @@ public class ConnectionUtils {
 
     /**
      * The returned provider does not close its {@link StsClient}: prefer {@link #credentialsProvider}.
+     * Without static keys, the base credentials of the {@code AssumeRole} call come from the SDK default chain, which is not proxied here.
      */
     public static StsAssumeRoleCredentialsProvider stsAssumeRoleCredentialsProvider(final AbstractConnection.AwsClientConfig awsClientConfig) {
         return stsAssumeRoleCredentialsProvider(awsClientConfig, stsClient(awsClientConfig));
@@ -141,6 +219,9 @@ public class ConnectionUtils {
         return roleSessionName != null ? roleSessionName : "kestra-plugin-s3-" + System.currentTimeMillis();
     }
 
+    /**
+     * The client signs with the configured static keys, otherwise with the SDK default chain, whose own calls are not proxied here.
+     */
     public static StsClient stsClient(final AbstractConnection.AwsClientConfig awsClientConfig) {
         var builder = stsClientBuilder(awsClientConfig);
         if (hasStaticKeys(awsClientConfig)) {

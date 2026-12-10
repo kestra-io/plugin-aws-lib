@@ -5,7 +5,10 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -23,6 +26,7 @@ import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
@@ -30,6 +34,7 @@ import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.sts.StsClient;
 import software.amazon.awssdk.services.sts.auth.StsAssumeRoleCredentialsProvider;
 import software.amazon.awssdk.services.sts.auth.StsAssumeRoleWithWebIdentityCredentialsProvider;
+import software.amazon.awssdk.utils.SdkAutoCloseable;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.greaterThan;
@@ -39,6 +44,7 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -208,6 +214,193 @@ class ConnectionUtilsTest {
         assertThat(
             ConnectionUtils.credentialsProvider(config("ak", null, null, null)),
             instanceOf(DefaultCredentialsProvider.class)
+        );
+    }
+
+    // --- default chain through the proxy (IRSA) ---
+
+    private static final String WEB_IDENTITY_XML = """
+        <AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>ASIAWEBIDENTITY</AccessKeyId><SecretAccessKey>web-secret</SecretAccessKey><SessionToken>web-token</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials><SubjectFromWebIdentityToken>subject</SubjectFromWebIdentityToken></AssumeRoleWithWebIdentityResult><ResponseMetadata><RequestId>req</RequestId></ResponseMetadata></AssumeRoleWithWebIdentityResponse>""";
+
+    @FunctionalInterface
+    private interface ThrowingRunnable {
+        void run() throws Exception;
+    }
+
+    // Web identity settings are system properties so they can be restored; env vars cannot be changed from a test.
+    private static void withIrsa(ThrowingRunnable body) throws Exception {
+        var tokenFile = Files.createTempFile("irsa-token", ".jwt");
+        Files.writeString(tokenFile, "eyJhbGciOiJSUzI1NiJ9.e30.sig");
+        System.clearProperty("aws.accessKeyId");
+        System.clearProperty("aws.secretAccessKey");
+        System.setProperty("aws.webIdentityTokenFile", tokenFile.toString());
+        System.setProperty("aws.roleArn", "arn:aws:iam::123456789012:role/irsa");
+        try {
+            body.run();
+        } finally {
+            System.clearProperty("aws.webIdentityTokenFile");
+            System.clearProperty("aws.roleArn");
+            Files.deleteIfExists(tokenFile);
+        }
+    }
+
+    private static LoopbackProxy recordingProxy(List<String> actions) throws Exception {
+        return new LoopbackProxy(PROXY_USER, PROXY_PASSWORD, request -> {
+            if (request.body().contains("Action=AssumeRoleWithWebIdentity")) {
+                actions.add("AssumeRoleWithWebIdentity");
+                return WEB_IDENTITY_XML;
+            }
+            actions.add("AssumeRole");
+            return ASSUME_ROLE_XML;
+        });
+    }
+
+    private static AbstractConnection.AwsClientConfig keylessConfig(LoopbackProxy proxy, String region, String stsEndpoint, String stsRoleArn) {
+        return new AbstractConnection.AwsClientConfig(
+            null, null, null, stsRoleArn, null, null, stsEndpoint, Duration.ofSeconds(900), region, null, null
+        ).withProxy(new AbstractConnection.AwsProxyConfig("127.0.0.1", proxy.port(), PROXY_USER, PROXY_PASSWORD));
+    }
+
+    private static HttpServer directStsListener(AtomicInteger hits) throws Exception {
+        var server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/", exchange -> {
+            hits.incrementAndGet();
+            exchange.getRequestBody().readAllBytes();
+            exchange.sendResponseHeaders(500, -1);
+            exchange.close();
+        });
+        server.start();
+        return server;
+    }
+
+    @Test
+    void credentialsProvider_shouldResolveWebIdentityCredentialsThroughTheProxy() throws Exception {
+        var actions = new CopyOnWriteArrayList<String>();
+        var directHits = new AtomicInteger();
+        var sts = directStsListener(directHits);
+        try (var proxy = recordingProxy(actions)) {
+            withIrsa(() -> {
+                var endpoint = "http://127.0.0.1:%d".formatted(sts.getAddress().getPort());
+                var provider = ConnectionUtils.credentialsProvider(keylessConfig(proxy, "us-east-1", endpoint, null));
+                try {
+                    assertThat(provider.resolveCredentials().accessKeyId(), is("ASIAWEBIDENTITY"));
+                } finally {
+                    ((SdkAutoCloseable) provider).close();
+                }
+
+                assertThat(actions, is(List.of("AssumeRoleWithWebIdentity")));
+                // The first attempt is challenged with a 407, the retry carries the credentials.
+                assertThat(proxy.count(407), greaterThan(0L));
+                assertThat(proxy.authorized(), is(1L));
+                assertThat(proxy.seen().getLast().target(), containsString("127.0.0.1:" + sts.getAddress().getPort()));
+                assertThat(directHits.get(), is(0));
+            });
+        } finally {
+            sts.stop(0);
+        }
+    }
+
+    @Test
+    void credentialsProvider_shouldFallBackToTheRegionChainWhenNoRegionIsSet() throws Exception {
+        var actions = new CopyOnWriteArrayList<String>();
+        try (var proxy = recordingProxy(actions)) {
+            withIrsa(() -> {
+                var provider = ConnectionUtils.credentialsProvider(keylessConfig(proxy, null, STS_ENDPOINT, null));
+                try {
+                    assertThat(provider.resolveCredentials().accessKeyId(), is("ASIAWEBIDENTITY"));
+                } finally {
+                    ((SdkAutoCloseable) provider).close();
+                }
+                assertThat(actions, is(List.of("AssumeRoleWithWebIdentity")));
+            });
+        }
+    }
+
+    @Test
+    void credentialsProvider_shouldBuildTheProxiedChainWithoutWebIdentitySettings() throws Exception {
+        try (var proxy = recordingProxy(new CopyOnWriteArrayList<>())) {
+            var provider = ConnectionUtils.credentialsProvider(keylessConfig(proxy, "us-east-1", STS_ENDPOINT, null));
+            try {
+                assertThat(provider, not(instanceOf(DefaultCredentialsProvider.class)));
+                // System properties come first in the chain, as with the SDK default chain.
+                assertThat(provider.resolveCredentials().accessKeyId(), is("AKIADEFAULTCHAIN"));
+                assertThat(proxy.seen(), is(empty()));
+            } finally {
+                ((SdkAutoCloseable) provider).close();
+            }
+        }
+    }
+
+    @Test
+    void defaultCredentialsProvider_shouldNotBuildTheStsClientWhenAnEarlierSourceResolves() throws Exception {
+        try (var proxy = recordingProxy(new CopyOnWriteArrayList<>())) {
+            withIrsa(() -> {
+                System.setProperty("aws.accessKeyId", "AKIADEFAULTCHAIN");
+                System.setProperty("aws.secretAccessKey", "default-chain-secret");
+                var built = new AtomicInteger();
+                var provider = ConnectionUtils.defaultCredentialsProvider(keylessConfig(proxy, "us-east-1", STS_ENDPOINT, null), () -> {
+                    built.incrementAndGet();
+                    return closeTrackingStsClient(new AtomicBoolean());
+                });
+                try {
+                    assertThat(provider.resolveCredentials().accessKeyId(), is("AKIADEFAULTCHAIN"));
+                    assertThat(built.get(), is(0));
+                } finally {
+                    ((SdkAutoCloseable) provider).close();
+                }
+            });
+        }
+    }
+
+    @Test
+    void defaultCredentialsProvider_shouldCloseTheLazilyBuiltStsClient() throws Exception {
+        try (var proxy = recordingProxy(new CopyOnWriteArrayList<>())) {
+            withIrsa(() -> {
+                var closed = new AtomicBoolean();
+                var provider = ConnectionUtils.defaultCredentialsProvider(
+                    keylessConfig(proxy, "us-east-1", STS_ENDPOINT, null),
+                    () -> closeTrackingStsClient(closed)
+                );
+                // The stub client cannot answer, which only matters for forcing the lazy build.
+                assertThrows(SdkException.class, provider::resolveCredentials);
+                assertThat(closed.get(), is(false));
+
+                ((SdkAutoCloseable) provider).close();
+
+                assertThat(closed.get(), is(true));
+            });
+        }
+    }
+
+    @Test
+    void credentialsProvider_shouldProxyBothWebIdentityAndAssumeRoleCalls() throws Exception {
+        var actions = new CopyOnWriteArrayList<String>();
+        try (var proxy = recordingProxy(actions)) {
+            withIrsa(() -> {
+                var provider = ConnectionUtils.credentialsProvider(keylessConfig(proxy, "us-east-1", STS_ENDPOINT, "arn:aws:iam::123456789012:role/demo"));
+                try {
+                    assertThat(provider.resolveCredentials().accessKeyId(), is("ASIAPROXYTEST"));
+                } finally {
+                    ((SdkAutoCloseable) provider).close();
+                }
+
+                assertThat(actions, is(List.of("AssumeRoleWithWebIdentity", "AssumeRole")));
+                assertThat(proxy.authorized(), is(2L));
+            });
+        }
+    }
+
+    private static StsClient closeTrackingStsClient(AtomicBoolean closed) {
+        return (StsClient) Proxy.newProxyInstance(
+            StsClient.class.getClassLoader(),
+            new Class<?>[]{StsClient.class},
+            (proxy, method, args) -> {
+                if (method.getName().equals("close")) {
+                    closed.set(true);
+                    return null;
+                }
+                throw SdkClientException.create("stub STS client");
+            }
         );
     }
 

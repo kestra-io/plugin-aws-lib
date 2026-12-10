@@ -7,14 +7,21 @@ import software.amazon.awssdk.utils.SdkAutoCloseable;
 
 /**
  * Closes the {@link StsClient} along with the STS credentials provider, which only closes its session cache.
+ * An optional base provider, which the SDK client was given but does not own, is closed too.
  */
 final class StsClientClosingCredentialsProvider implements AwsCredentialsProvider, SdkAutoCloseable {
     private final AwsCredentialsProvider delegate;
     private final StsClient stsClient;
+    private final AwsCredentialsProvider baseProvider;
 
     StsClientClosingCredentialsProvider(final AwsCredentialsProvider delegate, final StsClient stsClient) {
+        this(delegate, stsClient, null);
+    }
+
+    StsClientClosingCredentialsProvider(final AwsCredentialsProvider delegate, final StsClient stsClient, final AwsCredentialsProvider baseProvider) {
         this.delegate = delegate;
         this.stsClient = stsClient;
+        this.baseProvider = baseProvider;
     }
 
     @Override
@@ -28,10 +35,19 @@ final class StsClientClosingCredentialsProvider implements AwsCredentialsProvide
 
     @Override
     public void close() {
-        if (delegate instanceof SdkAutoCloseable closeable) {
-            closeable.close();
+        try {
+            if (delegate instanceof SdkAutoCloseable closeable) {
+                closeable.close();
+            }
+        } finally {
+            try {
+                stsClient.close();
+            } finally {
+                if (baseProvider instanceof SdkAutoCloseable closeable) {
+                    closeable.close();
+                }
+            }
         }
-        stsClient.close();
     }
 
     @Override
