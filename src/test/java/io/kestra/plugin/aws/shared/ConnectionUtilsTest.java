@@ -6,6 +6,7 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Base64;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -24,6 +25,7 @@ import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.core.exception.SdkException;
+import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.S3Client;
@@ -301,7 +303,8 @@ class ConnectionUtilsTest {
             var buckets = client.listBuckets().buckets();
 
             assertThat(buckets.getFirst().name(), is("proxied-bucket"));
-            assertThat(proxy.count(407), greaterThan(0L));
+            // Credentials are sent preemptively, so the proxy never has to challenge.
+            assertThat(proxy.count(407), is(0L));
             assertThat(proxy.authorized(), is(1L));
             assertThat(proxy.seen().getLast().target(), containsString("s3.proxy-test.invalid"));
         }
@@ -366,6 +369,27 @@ class ConnectionUtilsTest {
                 assertThat(proxy.authorized(), greaterThan(0L));
             }
         }
+    }
+
+    @Test
+    void configureSyncClient_shouldSendProxyAuthorizationOnTheFirstPutObjectThroughAStrictProxy() throws Exception {
+        try (var proxy = new LoopbackProxy(PROXY_USER, PROXY_PASSWORD, request -> "", true);
+             var client = ConnectionUtils.configureSyncClient(proxiedConfig(proxy, PROXY_PASSWORD, null), S3Client.builder()).forcePathStyle(true).build()) {
+            client.putObject(b -> b.bucket("bucket").key("key"), RequestBody.fromString("some body"));
+
+            var first = proxy.seen().getFirst();
+            assertThat(first.method(), is("PUT"));
+            assertThat(first.proxyAuthorization(), is("Basic " + Base64.getEncoder().encodeToString((PROXY_USER + ":" + PROXY_PASSWORD).getBytes(StandardCharsets.UTF_8))));
+            assertThat(proxy.count(407), is(0L));
+            assertThat(proxy.count(400), is(0L));
+            assertThat(proxy.authorized(), is(1L));
+        }
+    }
+
+    @Test
+    void apacheProxyConfiguration_shouldEnablePreemptiveBasicAuthOnlyWithAUsername() {
+        assertThat(ConnectionUtils.apacheProxyConfiguration(new AbstractConnection.AwsProxyConfig("proxy.example.com", 3128, "user", "pass")).preemptiveBasicAuthenticationEnabled(), is(true));
+        assertThat(ConnectionUtils.apacheProxyConfiguration(new AbstractConnection.AwsProxyConfig("proxy.example.com", 3128, null, null)).preemptiveBasicAuthenticationEnabled(), is(false));
     }
 
     @Test

@@ -178,6 +178,8 @@ public class ConnectionUtils {
             .endpoint(URI.create("http://" + host + ":" + proxy.port()))
             .username(proxy.username())
             .password(proxy.password())
+            // Otherwise a request body's 407 retry reaches strict proxies (squid) as a malformed request (400)
+            .preemptiveBasicAuthenticationEnabled(proxy.username() != null)
             .useSystemPropertyValues(false)
             .useEnvironmentVariableValues(false)
             .build();
