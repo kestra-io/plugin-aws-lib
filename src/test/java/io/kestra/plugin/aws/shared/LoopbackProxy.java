@@ -31,8 +31,19 @@ final class LoopbackProxy implements AutoCloseable {
     private final String expectedAuthorization;
     private final Function<Request, String> origin;
     private final List<Seen> seen = new CopyOnWriteArrayList<>();
+    private final boolean strict;
 
     LoopbackProxy(String username, String password, Function<Request, String> origin) throws IOException {
+        this(username, password, origin, false);
+    }
+
+    /**
+     * @param strict behave like squid: answer 407 to an unauthenticated request right after its headers, without
+     *               reading the body, and keep the connection open. The unread body then reaches the proxy as the next
+     *               request line, which is answered 400 and closes the connection.
+     */
+    LoopbackProxy(String username, String password, Function<Request, String> origin, boolean strict) throws IOException {
+        this.strict = strict;
         this.serverSocket = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
         this.expectedAuthorization = "Basic " + Base64.getEncoder().encodeToString((username + ":" + password).getBytes(StandardCharsets.UTF_8));
         this.origin = origin;
@@ -87,16 +98,28 @@ final class LoopbackProxy implements AutoCloseable {
                     return;
                 }
                 var parts = requestLine.split(" ");
+                if (strict && !(parts.length == 3 && parts[2].startsWith("HTTP/") && parts[0].matches("[A-Z]+"))) {
+                    seen.add(new Seen(parts[0], "", null, 400));
+                    write(out, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    return;
+                }
                 var headers = new HashMap<String, String>();
                 String line;
                 while ((line = readLine(in)) != null && !line.isEmpty()) {
                     var idx = line.indexOf(':');
                     headers.put(line.substring(0, idx).trim().toLowerCase(), line.substring(idx + 1).trim());
                 }
-                var body = readBody(in, headers);
                 var method = parts[0];
                 var target = parts[1];
                 var auth = headers.get("proxy-authorization");
+
+                if (strict && !tunnelled && !expectedAuthorization.equals(auth)) {
+                    seen.add(new Seen(method, target, auth, 407));
+                    write(out, "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\n\r\n");
+                    continue;
+                }
+
+                var body = readBody(in, headers);
 
                 if (!tunnelled && !expectedAuthorization.equals(auth)) {
                     seen.add(new Seen(method, target, auth, 407));

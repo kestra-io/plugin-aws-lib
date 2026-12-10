@@ -174,6 +174,9 @@ public class ConnectionUtils {
             .endpoint(URI.create("http://" + host + ":" + proxy.port()))
             .username(proxy.username())
             .password(proxy.password())
+            // Without it, a request with a body sent through an authenticated proxy to a plain http:// endpoint goes out
+            // without Proxy-Authorization; the 407 retry then reaches strict proxies (squid) as a malformed request (400).
+            .preemptiveBasicAuthenticationEnabled(proxy.username() != null)
             .useSystemPropertyValues(false)
             .useEnvironmentVariableValues(false)
             .build();
