@@ -17,6 +17,7 @@ import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpServer;
 
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Execution;
@@ -229,6 +230,11 @@ class ConnectionUtilsTest {
 
     // Web identity settings are system properties so they can be restored; env vars cannot be changed from a test.
     private static void withIrsa(ThrowingRunnable body) throws Exception {
+        // Environment credentials come before web identity in the chain and cannot be cleared from a test.
+        Assumptions.assumeTrue(
+            System.getenv("AWS_ACCESS_KEY_ID") == null && System.getenv("AWS_SECRET_ACCESS_KEY") == null && System.getenv("AWS_SESSION_TOKEN") == null,
+            "AWS environment credentials take precedence over IRSA in the default chain"
+        );
         var tokenFile = Files.createTempFile("irsa-token", ".jwt");
         Files.writeString(tokenFile, "eyJhbGciOiJSUzI1NiJ9.e30.sig");
         System.clearProperty("aws.accessKeyId");
@@ -313,6 +319,37 @@ class ConnectionUtilsTest {
                 }
                 assertThat(actions, is(List.of("AssumeRoleWithWebIdentity")));
             });
+        }
+    }
+
+    private static AbstractConnection.AwsClientConfig noRegionConfig(String stsEndpoint) {
+        return new AbstractConnection.AwsClientConfig(
+            null, null, null, null, null, null, stsEndpoint, Duration.ofSeconds(900), null, null, null
+        ).withProxy(new AbstractConnection.AwsProxyConfig("127.0.0.1", 3128, null, null));
+    }
+
+    private static Region noRegionFound() {
+        throw SdkClientException.create("no region");
+    }
+
+    @Test
+    void proxiedWebIdentityStsClient_shouldUseTheGlobalEndpointWhenNoRegionIsFound() {
+        Assumptions.assumeTrue(
+            System.getenv("AWS_ENDPOINT_URL") == null && System.getenv("AWS_ENDPOINT_URL_STS") == null
+                && System.getProperty("aws.endpointUrl") == null && System.getProperty("aws.endpointUrlSts") == null,
+            "An STS endpoint is configured in the environment"
+        );
+        try (var client = ConnectionUtils.proxiedWebIdentityStsClient(noRegionConfig(null), ConnectionUtilsTest::noRegionFound)) {
+            assertThat(client.serviceClientConfiguration().region(), is(Region.US_EAST_1));
+            assertThat(client.serviceClientConfiguration().endpointOverride(), is(java.util.Optional.of(URI.create("https://sts.amazonaws.com"))));
+        }
+    }
+
+    @Test
+    void proxiedWebIdentityStsClient_shouldKeepTheExplicitEndpointWhenNoRegionIsFound() {
+        try (var client = ConnectionUtils.proxiedWebIdentityStsClient(noRegionConfig("https://sts.example.com"), ConnectionUtilsTest::noRegionFound)) {
+            assertThat(client.serviceClientConfiguration().region(), is(Region.US_EAST_1));
+            assertThat(client.serviceClientConfiguration().endpointOverride(), is(java.util.Optional.of(URI.create("https://sts.example.com"))));
         }
     }
 

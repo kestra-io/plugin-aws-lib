@@ -39,12 +39,6 @@ final class ProxiedWebIdentityCredentialsProvider implements AwsCredentialsProvi
         return delegate;
     }
 
-    boolean isBuilt() {
-        synchronized (this) {
-            return delegate != null || stsClient != null;
-        }
-    }
-
     @Override
     public synchronized void close() {
         if (closed) {
