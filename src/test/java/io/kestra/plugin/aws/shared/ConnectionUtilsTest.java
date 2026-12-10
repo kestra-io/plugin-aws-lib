@@ -1,10 +1,16 @@
 package io.kestra.plugin.aws.shared;
 
 import java.lang.reflect.Proxy;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import com.sun.net.httpserver.HttpServer;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -264,7 +270,7 @@ class ConnectionUtilsTest {
 
     @BeforeEach
     void setStaticCredentials() {
-        // The STS client of an assume-role config signs with the default provider chain.
+        // Without keys in the config, the STS client of an assume-role config signs with the default provider chain.
         System.setProperty("aws.accessKeyId", "AKIAPROXYTEST");
         System.setProperty("aws.secretAccessKey", "proxy-test-secret");
     }
@@ -422,5 +428,42 @@ class ConnectionUtilsTest {
 
         assertThat(exception.getMessage(), containsString("proxy.address"));
         assertDoesNotThrow(() -> ConnectionUtils.rejectLinkLocalMetadataHost("10.0.0.1", "proxy.address"));
+    }
+
+    @Test
+    void credentialsProvider_shouldSignAssumeRoleWithTheConfiguredStaticKeys() throws Exception {
+        System.setProperty("aws.accessKeyId", "AKIADEFAULTCHAIN");
+        System.setProperty("aws.secretAccessKey", "default-chain-secret");
+        var authorization = new AtomicReference<String>();
+        var securityToken = new AtomicReference<String>();
+        var server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/", exchange -> {
+            authorization.set(exchange.getRequestHeaders().getFirst("Authorization"));
+            securityToken.set(exchange.getRequestHeaders().getFirst("X-Amz-Security-Token"));
+            exchange.getRequestBody().readAllBytes();
+            var body = ASSUME_ROLE_XML.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.start();
+        try {
+            var config = new AbstractConnection.AwsClientConfig(
+                "AKIACONFIGURED", "configured-secret", "configured-session-token", "arn:aws:iam::123456789012:role/demo", null, null,
+                "http://127.0.0.1:" + server.getAddress().getPort(), Duration.ofSeconds(900), "us-east-1", null, null
+            );
+
+            var provider = ConnectionUtils.credentialsProvider(config);
+            try {
+                assertThat(provider.resolveCredentials().accessKeyId(), is("ASIAPROXYTEST"));
+            } finally {
+                ((AutoCloseable) provider).close();
+            }
+
+            assertThat(authorization.get(), containsString("Credential=AKIACONFIGURED/"));
+            assertThat(securityToken.get(), is("configured-session-token"));
+        } finally {
+            server.stop(0);
+        }
     }
 }

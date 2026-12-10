@@ -146,7 +146,11 @@ public class ConnectionUtils {
     }
 
     public static StsClient stsClient(final AbstractConnection.AwsClientConfig awsClientConfig) {
-        return stsClientBuilder(awsClientConfig).build();
+        var builder = stsClientBuilder(awsClientConfig);
+        if (StringUtils.isNotEmpty(awsClientConfig.accessKeyId()) && StringUtils.isNotEmpty(awsClientConfig.secretKeyId())) {
+            builder.credentialsProvider(staticCredentialsProvider(awsClientConfig));
+        }
+        return builder.build();
     }
 
     private static StsClientBuilder stsClientBuilder(final AbstractConnection.AwsClientConfig awsClientConfig) {
