@@ -101,7 +101,8 @@ public interface AbstractConnectionInterface {
         description = """
             Routes the AWS SDK calls made by the clients this connection builds, including STS, through an HTTP proxy. The proxy is used only when `address` is set, and `port` is then required.
             `type` defaults to `DIRECT` and must be set to `HTTP`: `DIRECT` and `SOCKS` are rejected when `address` is set. When `username` is set, it is sent to the proxy with the optional `password` using Basic authentication.
-            When a proxy is set, the JVM proxy properties and the `HTTP_PROXY` / `NO_PROXY` environment variables are ignored.
+            When a proxy is set, the clients this connection builds ignore the JVM proxy properties and the `HTTP_PROXY` / `NO_PROXY` environment variables.
+            When `accessKeyId` and `secretKeyId` are not both set, the credentials of the worker are resolved through the proxy as well when they come from a web identity token file (`AWS_WEB_IDENTITY_TOKEN_FILE`, EKS IRSA), including the base credentials used to assume `stsRoleArn`. Container (Pod Identity) and instance metadata credentials are link-local and stay direct. Profile-based role assumption, SSO and `credential_process` are not proxied. The SDK profile provider reads only the JVM proxy properties of the worker (`-Dhttps.proxyHost`, `-Dhttps.proxyPort`), so set them for these.
 
             ```yaml
             proxy:
