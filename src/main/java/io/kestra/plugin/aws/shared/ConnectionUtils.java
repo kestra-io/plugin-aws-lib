@@ -4,8 +4,6 @@ import java.net.InetAddress;
 import java.net.URI;
 import java.net.UnknownHostException;
 import java.time.Duration;
-import java.util.function.Supplier;
-import java.util.stream.Stream;
 
 import org.apache.commons.lang3.StringUtils;
 
@@ -33,7 +31,6 @@ import software.amazon.awssdk.services.sts.auth.StsAssumeRoleWithWebIdentityCred
 import software.amazon.awssdk.services.sts.model.AssumeRoleRequest;
 import software.amazon.awssdk.services.sts.model.AssumeRoleWithWebIdentityRequest;
 import software.amazon.awssdk.services.sts.model.IdpCommunicationErrorException;
-import software.amazon.awssdk.utils.SdkAutoCloseable;
 
 public class ConnectionUtils {
     /**
@@ -52,21 +49,9 @@ public class ConnectionUtils {
 
         if (StringUtils.isNotEmpty(awsClientConfig.stsRoleArn())) {
             if (!hasStaticKeys(awsClientConfig) && awsClientConfig.proxy() != null) {
-                // Signed with the default chain, so proxy its web identity call too; the wrapper owns the base provider.
-                var baseProvider = defaultCredentialsProvider(awsClientConfig);
-                StsClient stsClient = null;
-                try {
-                    stsClient = stsClientBuilder(awsClientConfig).credentialsProvider(baseProvider).build();
-                    return new StsClientClosingCredentialsProvider(stsAssumeRoleCredentialsProvider(awsClientConfig, stsClient), stsClient, baseProvider);
-                } catch (RuntimeException e) {
-                    if (stsClient != null) {
-                        stsClient.close();
-                    }
-                    if (baseProvider instanceof SdkAutoCloseable closeable) {
-                        closeable.close();
-                    }
-                    throw e;
-                }
+                // Signed with the default chain, so its web identity call goes through the proxy too. Closing the client closes the chain.
+                var stsClient = stsClientBuilder(awsClientConfig).credentialsProvider(defaultCredentialsProvider(awsClientConfig)).build();
+                return new StsClientClosingCredentialsProvider(stsAssumeRoleCredentialsProvider(awsClientConfig, stsClient), stsClient);
             }
             var stsClient = stsClient(awsClientConfig);
             return new StsClientClosingCredentialsProvider(stsAssumeRoleCredentialsProvider(awsClientConfig, stsClient), stsClient);
@@ -79,17 +64,8 @@ public class ConnectionUtils {
         return defaultCredentialsProvider(awsClientConfig);
     }
 
+    /** Without a proxy this is the SDK default chain, with one the web identity entry (EKS IRSA) calls STS through the proxy. */
     static AwsCredentialsProvider defaultCredentialsProvider(final AbstractConnection.AwsClientConfig awsClientConfig) {
-        return defaultCredentialsProvider(awsClientConfig, () -> proxiedWebIdentityStsClient(awsClientConfig));
-    }
-
-    /**
-     * Without a proxy this is the SDK default chain, unchanged. With one it is the same chain in the same order, except that
-     * the web identity entry (EKS IRSA) calls STS through the proxy. Container and instance-metadata credentials are link-local
-     * and stay direct. Profile-based role assumption, SSO and {@code credential_process} are built inside the SDK profile provider,
-     * which cannot take an injected client: they are not proxied.
-     */
-    static AwsCredentialsProvider defaultCredentialsProvider(final AbstractConnection.AwsClientConfig awsClientConfig, final Supplier<StsClient> webIdentityStsClient) {
         if (awsClientConfig.proxy() == null) {
             return DefaultCredentialsProvider.builder().build();
         }
@@ -99,11 +75,12 @@ public class ConnectionUtils {
             .addCredentialsProvider(SystemPropertyCredentialsProvider.create())
             .addCredentialsProvider(EnvironmentVariableCredentialsProvider.create());
 
-        // The SDK builder throws when these are missing, so skip the entry like the default chain does.
+        // Skip the entry so workers without IRSA never build the STS client.
         if (SdkSystemSetting.AWS_WEB_IDENTITY_TOKEN_FILE.getStringValue().isPresent() && SdkSystemSetting.AWS_ROLE_ARN.getStringValue().isPresent()) {
-            chain.addCredentialsProvider(new ProxiedWebIdentityCredentialsProvider(webIdentityStsClient));
+            chain.addCredentialsProvider(new ProxiedWebIdentityCredentialsProvider(() -> proxiedWebIdentityStsClient(awsClientConfig)));
         }
 
+        // Container and instance metadata credentials are link-local so they stay direct. Profile role assumption, SSO and credential_process live inside the SDK profile provider and are not proxied.
         return chain
             .addCredentialsProvider(ProfileCredentialsProvider.create())
             .addCredentialsProvider(ContainerCredentialsProvider.builder().build())
@@ -111,36 +88,21 @@ public class ConnectionUtils {
             .build();
     }
 
-    private static StsClient proxiedWebIdentityStsClient(final AbstractConnection.AwsClientConfig awsClientConfig) {
-        return proxiedWebIdentityStsClient(awsClientConfig, () -> new DefaultAwsRegionProviderChain().getRegion());
-    }
-
-    // Same as the SDK IRSA client (unsigned call, region chain, us-east-1 + global endpoint as last resort, retry on IdP errors), plus the task proxy.
-    static StsClient proxiedWebIdentityStsClient(final AbstractConnection.AwsClientConfig awsClientConfig, final Supplier<Region> regionChain) {
-        var builder = stsClientBuilder(awsClientConfig)
+    // Same as the SDK IRSA client: unsigned call, region chain with a global endpoint fallback, retry on IdP errors. The task's stsEndpointOverride is ignored on purpose, it must never receive the pod's token.
+    static StsClient proxiedWebIdentityStsClient(final AbstractConnection.AwsClientConfig awsClientConfig) {
+        var builder = baseStsClientBuilder(awsClientConfig)
             .credentialsProvider(AnonymousCredentialsProvider.create())
             .overrideConfiguration(o -> o.retryStrategy(
                 AwsRetryStrategy.defaultRetryStrategy().toBuilder().retryOnException(IdpCommunicationErrorException.class).build()
             ));
         if (awsClientConfig.region() == null) {
             try {
-                builder.region(regionChain.get());
+                builder.region(new DefaultAwsRegionProviderChain().getRegion());
             } catch (SdkClientException e) {
-                builder.region(Region.US_EAST_1);
-                // The SDK also pins the global endpoint here; an explicit endpoint, however configured, always wins.
-                if (StringUtils.isBlank(awsClientConfig.stsEndpointOverride()) && !hasStsEndpointSetting()) {
-                    builder.endpointOverride(URI.create("https://sts.amazonaws.com"));
-                }
+                builder.region(Region.US_EAST_1).endpointOverride(URI.create("https://sts.amazonaws.com"));
             }
         }
         return builder.build();
-    }
-
-    private static boolean hasStsEndpointSetting() {
-        return Stream.of("AWS_ENDPOINT_URL_STS", "AWS_ENDPOINT_URL")
-            .anyMatch(name -> StringUtils.isNotBlank(System.getenv(name)))
-            || Stream.of("aws.endpointUrlSts", "aws.endpointUrl")
-            .anyMatch(name -> StringUtils.isNotBlank(System.getProperty(name)));
     }
 
     public static StaticCredentialsProvider staticCredentialsProvider(final AbstractConnection.AwsClientConfig awsClientConfig) {
@@ -245,20 +207,25 @@ public class ConnectionUtils {
         return StringUtils.isNotEmpty(awsClientConfig.accessKeyId()) && StringUtils.isNotEmpty(awsClientConfig.secretKeyId());
     }
 
-    private static StsClientBuilder stsClientBuilder(final AbstractConnection.AwsClientConfig awsClientConfig) {
+    private static StsClientBuilder baseStsClientBuilder(final AbstractConnection.AwsClientConfig awsClientConfig) {
         var builder = StsClient.builder()
             .httpClientBuilder(serviceDefaults -> apacheHttpClientBuilder(awsClientConfig).build());
+
+        final String regionString = awsClientConfig.region();
+        if (regionString != null) {
+            builder.applyMutation(stsClientBuilder -> stsClientBuilder.region(Region.of(regionString)));
+        }
+        return builder;
+    }
+
+    private static StsClientBuilder stsClientBuilder(final AbstractConnection.AwsClientConfig awsClientConfig) {
+        var builder = baseStsClientBuilder(awsClientConfig);
 
         final String stsEndpointOverride = awsClientConfig.stsEndpointOverride();
         if (StringUtils.isNotBlank(stsEndpointOverride)) {
             URI stsEndpointUri = URI.create(stsEndpointOverride.trim());
             rejectLinkLocalMetadataHost(stsEndpointUri);
             builder.applyMutation(stsClientBuilder -> stsClientBuilder.endpointOverride(stsEndpointUri));
-        }
-
-        final String regionString = awsClientConfig.region();
-        if (regionString != null) {
-            builder.applyMutation(stsClientBuilder -> stsClientBuilder.region(Region.of(regionString)));
         }
         return builder;
     }

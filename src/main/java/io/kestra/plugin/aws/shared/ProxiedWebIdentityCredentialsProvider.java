@@ -10,13 +10,13 @@ import software.amazon.awssdk.utils.SdkAutoCloseable;
 
 /**
  * Web identity token file (EKS IRSA) credentials whose STS client is built on the first resolve, so tasks
- * that get their credentials elsewhere in the chain never allocate an HTTP client pool. Thread-safe.
+ * that get their credentials elsewhere in the chain never allocate an HTTP client pool. Thread-safe, locks only on the first build.
  */
 final class ProxiedWebIdentityCredentialsProvider implements AwsCredentialsProvider, SdkAutoCloseable {
     private final Supplier<StsClient> stsClientFactory;
+    private volatile StsWebIdentityTokenFileCredentialsProvider delegate;
+    private volatile boolean closed;
     private StsClient stsClient;
-    private StsWebIdentityTokenFileCredentialsProvider delegate;
-    private boolean closed;
 
     ProxiedWebIdentityCredentialsProvider(final Supplier<StsClient> stsClientFactory) {
         this.stsClientFactory = stsClientFactory;
@@ -24,12 +24,16 @@ final class ProxiedWebIdentityCredentialsProvider implements AwsCredentialsProvi
 
     @Override
     public AwsCredentials resolveCredentials() {
-        return delegate().resolveCredentials();
+        var current = delegate;
+        if (closed) {
+            throw closedException();
+        }
+        return (current != null ? current : build()).resolveCredentials();
     }
 
-    private synchronized StsWebIdentityTokenFileCredentialsProvider delegate() {
+    private synchronized StsWebIdentityTokenFileCredentialsProvider build() {
         if (closed) {
-            throw new IllegalStateException("The credentials provider is closed.");
+            throw closedException();
         }
         if (delegate == null) {
             stsClient = stsClientFactory.get();
@@ -37,6 +41,10 @@ final class ProxiedWebIdentityCredentialsProvider implements AwsCredentialsProvi
             delegate = StsWebIdentityTokenFileCredentialsProvider.builder().stsClient(stsClient).build();
         }
         return delegate;
+    }
+
+    private static IllegalStateException closedException() {
+        return new IllegalStateException("The credentials provider is closed.");
     }
 
     @Override
